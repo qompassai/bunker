@@ -14,6 +14,11 @@ use signature::{Signer as _, Verifier as _};
 pub const HYBRID_SIG_LEN: usize = 64 + 3309;
 pub const HYBRID_KEYPAIR_LEN: usize = 64 + 32;
 pub const HYBRID_PUBKEY_LEN: usize = 32 + 1952;
+/// SLH-DSA (FIPS 205) parameter set of record: SLH-DSA-SHA2-128f.
+/// Secret key 64 B, public key 32 B, signature 17,088 B.
+pub const SLHDSA_SIG_LEN: usize = 17088;
+pub const SLHDSA_KEYPAIR_LEN: usize = 64;
+pub const SLHDSA_PUBKEY_LEN: usize = 32;
 
 fn validate_name(name: &str) -> anyhow::Result<()> {
     if name.is_empty() || name.contains(':') {
@@ -269,5 +274,96 @@ impl HybridPublicKey {
             (false, _) => anyhow::bail!("Hybrid signature verification failed: ed25519"),
             (_, false) => anyhow::bail!("Hybrid signature verification failed: mldsa65"),
         }
+    }
+}
+
+/// An SLH-DSA (SPHINCS+, FIPS 205) keypair, parameter set
+/// SLH-DSA-SHA2-128f, in the same `name:base64` string format as
+/// the other key types. The secret export is the 64-byte FIPS 205
+/// secret key; a signature is 17,088 bytes.
+#[derive(Debug)]
+pub struct SlhDsaKeypair {
+    name: String,
+    signing_key: slh_dsa::SigningKey<slh_dsa::Sha2_128f>,
+}
+
+impl SlhDsaKeypair {
+    pub fn generate(name: &str) -> anyhow::Result<Self> {
+        validate_name(name)?;
+        Ok(Self {
+            name: name.to_string(),
+            signing_key: slh_dsa::SigningKey::<slh_dsa::Sha2_128f>::new(&mut rand_core::OsRng),
+        })
+    }
+
+    pub fn from_str(keypair: &str) -> anyhow::Result<Self> {
+        let (name, bytes) = decode_string(keypair, SLHDSA_KEYPAIR_LEN, None)?;
+        let signing_key = slh_dsa::SigningKey::<slh_dsa::Sha2_128f>::try_from(bytes.as_slice())
+            .map_err(|_| anyhow::anyhow!("Invalid SLH-DSA secret key payload"))?;
+        Ok(Self { name: name.to_string(), signing_key })
+    }
+
+    pub fn export_keypair(&self) -> String {
+        format!("{}:{}", self.name, BASE64.encode(self.signing_key.to_vec()))
+    }
+
+    pub fn export_public_key(&self) -> String {
+        self.to_public_key().export()
+    }
+
+    pub fn to_public_key(&self) -> SlhDsaPublicKey {
+        let vk: &slh_dsa::VerifyingKey<slh_dsa::Sha2_128f> = self.signing_key.as_ref();
+        SlhDsaPublicKey {
+            name: self.name.clone(),
+            bytes: vk.to_vec().try_into().expect("SLH-DSA public key is 32 bytes"),
+        }
+    }
+
+    pub fn name(&self) -> &str { &self.name }
+
+    pub fn sign(&self, message: &[u8]) -> String {
+        use slh_dsa::signature::Signer as _;
+        let sig: slh_dsa::Signature<slh_dsa::Sha2_128f> =
+            self.signing_key.try_sign(message).expect("SLH-DSA signing cannot fail for a bounded message");
+        format!("{}:{}", self.name, BASE64.encode(sig.to_vec()))
+    }
+
+    pub fn verify(&self, message: &[u8], signature: &str) -> anyhow::Result<()> {
+        self.to_public_key().verify(message, signature)
+    }
+}
+
+/// An SLH-DSA public key (32 bytes of payload).
+#[derive(Debug, Clone)]
+pub struct SlhDsaPublicKey {
+    name: String,
+    bytes: [u8; SLHDSA_PUBKEY_LEN],
+}
+
+impl SlhDsaPublicKey {
+    pub fn from_str(public_key: &str) -> anyhow::Result<Self> {
+        let (name, bytes) = decode_string(public_key, SLHDSA_PUBKEY_LEN, None)?;
+        let arr: [u8; SLHDSA_PUBKEY_LEN] = bytes.try_into().unwrap();
+        // Validate by construction: the payload must parse as a key.
+        slh_dsa::VerifyingKey::<slh_dsa::Sha2_128f>::try_from(&arr[..])
+            .map_err(|_| anyhow::anyhow!("Invalid SLH-DSA public key payload"))?;
+        Ok(Self { name: name.to_string(), bytes: arr })
+    }
+
+    pub fn export(&self) -> String {
+        format!("{}:{}", self.name, BASE64.encode(self.bytes))
+    }
+
+    pub fn name(&self) -> &str { &self.name }
+
+    pub fn verify(&self, message: &[u8], signature: &str) -> anyhow::Result<()> {
+        use slh_dsa::signature::Verifier as _;
+        let (_, bytes) = decode_string(signature, SLHDSA_SIG_LEN, Some(&self.name))?;
+        let sig = slh_dsa::Signature::<slh_dsa::Sha2_128f>::try_from(bytes.as_slice())
+            .map_err(|_| anyhow::anyhow!("Invalid SLH-DSA signature payload"))?;
+        let verifying_key = slh_dsa::VerifyingKey::<slh_dsa::Sha2_128f>::try_from(&self.bytes[..])
+            .map_err(|_| anyhow::anyhow!("Invalid SLH-DSA public key payload"))?;
+        verifying_key.verify(message, &sig)
+            .map_err(|_| anyhow::anyhow!("SLH-DSA signature verification failed"))
     }
 }

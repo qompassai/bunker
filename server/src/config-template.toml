@@ -85,3 +85,17 @@ token-ed25519-secret-base64 = "%token_ed25519_secret_base64%"
 # Can also be set via the BUNKER_SERVER_TOKEN_ED25519_PUBKEY_BASE64
 # environment variable.
 #token-ed25519-pubkey-base64 = ""
+
+[signing]
+# Server-wide hybrid signing (estate mode): both or neither.
+#hybrid-key-name = "my-cache-hybrid-1"
+#hybrid-secret-key-file = "/path/to/hybrid.key"
+# Server-wide SPHINCS+ (SLH-DSA, FIPS 205) signing: both or neither.
+# When set, narinfos and artifacts carry an additional SPHINCS+
+# signature under this key name.
+#sphincs-key-name = "my-cache-sphincs-1"
+#sphincs-secret-key-file = "/path/to/sphincs.key"
+# Per-cache classical key custody: when set, cache private keys
+# live in 0600 files in this directory instead of the database.
+# Move existing keys with `bunkeradm migrate-cache-keys`.
+#cache-keys-dir = "/path/to/cache-keys"

@@ -1,6 +1,7 @@
 pub mod app;
 pub mod artifacts;
 pub mod config;
+pub mod custody;
 pub mod db;
 pub mod gc;
 pub mod oobe;
@@ -18,6 +19,7 @@ use crate::storage::Storage;
 
 async fn make_state(config: &Config) -> Result<AppState> {
     let db = Db::open(&config.database.url)?;
+    db.migrate()?;
     let storage = Storage::new(&config.storage).await?;
     Ok(AppState {
         config: Arc::new(config.clone()),

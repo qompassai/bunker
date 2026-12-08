@@ -345,24 +345,61 @@ async fn nix_cache_info(
     Ok(([(header::CONTENT_TYPE, "text/x-nix-cache-info")], body).into_response())
 }
 
-/// Signs `message` for a cache: hybrid when configured, else the
-/// cache's own keypair.
-fn sign_for_cache(state: &AppState, cache: &CacheRow, message: &[u8]) -> Result<String> {
-    if let Some(hybrid) = state.config.hybrid_keypair() {
-        return Ok(hybrid.sign(message));
+/// Resolves a cache's classical keypair under the custody rules:
+/// a non-empty `keypair` column is database custody (the legacy
+/// marker); an empty one means file custody under
+/// `signing.cache-keys-dir`.
+pub fn keypair_for_cache(state: &AppState, cache: &CacheRow) -> Result<NixKeypair> {
+    if !cache.keypair.trim().is_empty() {
+        return NixKeypair::from_str(&cache.keypair)
+            .map_err(|e| ServerError::internal(anyhow!("Invalid keypair in database: {e}")));
     }
-    let keypair = NixKeypair::from_str(&cache.keypair)
-        .map_err(|e| ServerError::internal(anyhow!("Invalid keypair in database: {e}")))?;
-    Ok(keypair.sign(message))
+    let dir = state.config.signing.cache_keys_dir.as_ref().ok_or_else(|| {
+        ServerError::internal(anyhow!(
+            "Cache {:?} is in file custody but signing.cache-keys-dir is not configured",
+            cache.name
+        ))
+    })?;
+    crate::custody::read_cache_keypair_file(&crate::custody::cache_key_path(dir, &cache.name))
+        .map_err(ServerError::internal)
+}
+
+/// The cache's classical public key: the recorded column when the
+/// key is in file custody, otherwise derived from the keypair.
+pub fn classical_public_key_for_cache(state: &AppState, cache: &CacheRow) -> Result<String> {
+    if let Some(public_key) = &cache.public_key {
+        return Ok(public_key.clone());
+    }
+    Ok(keypair_for_cache(state, cache)?.export_public_key())
+}
+
+/// Signs `message` for a cache with its CLASSICAL key explicitly.
+/// Artefact signing uses this, never the hybrid-aware path.
+pub fn sign_classical_for_cache(state: &AppState, cache: &CacheRow, message: &[u8]) -> Result<String> {
+    Ok(keypair_for_cache(state, cache)?.sign(message))
+}
+
+/// All narinfo signatures for a cache, in emitted order: classical
+/// first (stock-Nix verifiable), hybrid second when configured,
+/// SPHINCS+ third when configured. In hybrid mode the hybrid key
+/// stays the advertised identity; the classical signature is what
+/// stock Nix verifies (see REDERIVATION.md).
+fn signs_for_cache(state: &AppState, cache: &CacheRow, message: &[u8]) -> Result<Vec<String>> {
+    let mut sigs = vec![sign_classical_for_cache(state, cache, message)?];
+    if let Some(hybrid) = state.config.hybrid_keypair() {
+        sigs.push(hybrid.sign(message));
+    }
+    if let Some(sphincs) = state.config.sphincs_keypair() {
+        sigs.push(sphincs.sign(message));
+    }
+    Ok(sigs)
 }
 
 fn public_key_for_cache(state: &AppState, cache: &CacheRow) -> Result<String> {
     if let Some(hybrid) = state.config.hybrid_keypair() {
         return Ok(hybrid.export_public_key());
     }
-    let keypair = NixKeypair::from_str(&cache.keypair)
-        .map_err(|e| ServerError::internal(anyhow!("Invalid keypair in database: {e}")))?;
-    Ok(keypair.export_public_key())
+    classical_public_key_for_cache(state, cache)
 }
 
 async fn get_narinfo(
@@ -421,7 +458,7 @@ async fn get_narinfo(
         nar.nar_size,
         references_full.join(",")
     );
-    let signature = sign_for_cache(&state, &cache, fingerprint.as_bytes())?;
+    let signatures = signs_for_cache(&state, &cache, fingerprint.as_bytes())?;
 
     let mut out = String::new();
     out.push_str(&format!("StorePath: {store_path}\n"));
@@ -438,7 +475,9 @@ async fn get_narinfo(
             out.push_str(&format!("Deriver: {deriver}\n"));
         }
     }
-    out.push_str(&format!("Sig: {signature}\n"));
+    for signature in &signatures {
+        out.push_str(&format!("Sig: {signature}\n"));
+    }
     if let Some(ca) = &object.ca {
         out.push_str(&format!("CA: {ca}\n"));
     }
@@ -487,7 +526,7 @@ async fn get_nar(
     }
 
     if chunk_files.len() == 1 {
-        match state.storage.download(&chunk_files[0], false).await? {
+        match state.storage.download(&chunk_files[0], !cache.is_public).await? {
             Download::Url(url) => {
                 let mut res = Redirect::temporary(&url).into_response();
                 res.headers_mut().insert(
@@ -534,6 +573,15 @@ fn cache_config_document(
         substituter_endpoint: Some(req.substituter_endpoint(&state.config, &cache.name)),
         api_endpoint: Some(req.api_endpoint(&state.config)),
         public_key: Some(public_key_for_cache(state, cache)?),
+        classical_public_key: if state.config.hybrid_keypair().is_some() {
+            Some(classical_public_key_for_cache(state, cache)?)
+        } else {
+            None
+        },
+        sphincs_public_key: state
+            .config
+            .sphincs_keypair()
+            .map(|k| k.export_public_key()),
         is_public: Some(cache.is_public),
         store_dir: Some(cache.store_dir.clone()),
         priority: Some(cache.priority),
@@ -567,13 +615,25 @@ async fn create_cache_config(
         KeypairConfig::Generate => NixKeypair::generate(cache_name.as_str())?,
         KeypairConfig::Keypair(kp) => kp.clone(),
     };
+    // File custody from birth when a keys directory is configured:
+    // the keypair goes to its 0600 file and the row records only
+    // the public key with the keypair column emptied.
+    let (stored_keypair, public_key) = match &state.config.signing.cache_keys_dir {
+        Some(dir) => {
+            crate::custody::write_cache_keypair_file(dir, cache_name.as_str(), &keypair)
+                .map_err(ServerError::internal)?;
+            (String::new(), Some(keypair.export_public_key()))
+        }
+        None => (keypair.export_keypair(), None),
+    };
     let inserted = state.db.insert_cache(
         cache_name.as_str(),
-        &keypair.export_keypair(),
+        &stored_keypair,
         create.is_public,
         &create.store_dir,
         create.priority,
         &create.upstream_cache_key_names,
+        public_key.as_deref(),
     )?;
     if !inserted {
         return Err(ServerError::cache_already_exists());

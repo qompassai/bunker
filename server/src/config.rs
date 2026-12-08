@@ -14,7 +14,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use bunker_common::token::{
     decode_token_ed25519_pubkey_base64, decode_token_ed25519_secret_base64, SignatureType,
 };
-use bunker_common::HybridKeypair;
+use bunker_common::{HybridKeypair, SlhDsaKeypair};
 use serde::Deserialize;
 use xdg::BaseDirectories;
 
@@ -44,6 +44,7 @@ pub struct Config {
     pub jwt: JwtConfig,
     pub signing: SigningConfig,
     pub hybrid_keypair: Option<Arc<HybridKeypair>>,
+    pub sphincs_keypair: Option<Arc<SlhDsaKeypair>>,
 }
 
 #[derive(Clone, Debug)]
@@ -206,6 +207,15 @@ pub struct SigningConfig {
     pub hybrid_key_name: Option<String>,
     #[serde(rename = "hybrid-secret-key-file", default)]
     pub hybrid_secret_key_file: Option<PathBuf>,
+    #[serde(rename = "sphincs-key-name", default)]
+    pub sphincs_key_name: Option<String>,
+    #[serde(rename = "sphincs-secret-key-file", default)]
+    pub sphincs_secret_key_file: Option<PathBuf>,
+    /// Directory holding per-cache classical key files (0600).
+    /// When set, new caches are written straight to file custody
+    /// and `bunkeradm migrate-cache-keys` moves existing ones.
+    #[serde(rename = "cache-keys-dir", default)]
+    pub cache_keys_dir: Option<PathBuf>,
 }
 
 // ---- Raw TOML shapes -------------------------------------------------
@@ -354,6 +364,7 @@ impl RawConfig {
             },
             signing: self.signing,
             hybrid_keypair: None,
+            sphincs_keypair: None,
         })
     }
 }
@@ -433,6 +444,77 @@ impl Config {
     pub fn hybrid_keypair(&self) -> Option<&HybridKeypair> {
         self.hybrid_keypair.as_deref()
     }
+
+    pub fn sphincs_keypair(&self) -> Option<&SlhDsaKeypair> {
+        self.sphincs_keypair.as_deref()
+    }
+
+    fn load_configured_sphincs_keypair(&mut self) -> Result<()> {
+        match (
+            &self.signing.sphincs_key_name,
+            &self.signing.sphincs_secret_key_file,
+        ) {
+            (None, None) => Ok(()),
+            (Some(name), Some(path)) => {
+                let keypair = load_sphincs_keypair(name, path)?;
+                eprintln!("Loaded SPHINCS+ signing key {name:?} from {}", path.display());
+                self.sphincs_keypair = Some(Arc::new(keypair));
+                Ok(())
+            }
+            (Some(_), None) => Err(anyhow!(
+                "signing.sphincs-key-name is set but signing.sphincs-secret-key-file is missing; configure both or neither"
+            )),
+            (None, Some(_)) => Err(anyhow!(
+                "signing.sphincs-secret-key-file is set but signing.sphincs-key-name is missing; configure both or neither"
+            )),
+        }
+    }
+}
+
+/// Reads an SLH-DSA secret key file (bounded, strict canonical parse).
+pub fn read_sphincs_keypair_file(path: &Path) -> Result<SlhDsaKeypair> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("Failed to open SPHINCS+ secret key file: {}", path.display()))?;
+    let mut contents = Vec::new();
+    file.take(HYBRID_SECRET_KEY_FILE_BYTES_MAX + 1)
+        .read_to_end(&mut contents)
+        .with_context(|| format!("Failed to read SPHINCS+ secret key file: {}", path.display()))?;
+    if contents.len() as u64 > HYBRID_SECRET_KEY_FILE_BYTES_MAX {
+        return Err(anyhow!(
+            "SPHINCS+ secret key file {} is too large: {} bytes (maximum {})",
+            path.display(),
+            contents.len(),
+            HYBRID_SECRET_KEY_FILE_BYTES_MAX
+        ));
+    }
+    let text = String::from_utf8(contents).map_err(|_| {
+        anyhow!("SPHINCS+ secret key file {} is not valid UTF-8", path.display())
+    })?;
+    SlhDsaKeypair::from_str(text.trim())
+        .map_err(|e| anyhow!("Invalid SPHINCS+ secret key in {}: {e}", path.display()))
+}
+
+/// Loads an SLH-DSA keypair, checks its name, and probes sign/verify.
+pub fn load_sphincs_keypair(expected_name: &str, path: &Path) -> Result<SlhDsaKeypair> {
+    let keypair = read_sphincs_keypair_file(path)?;
+    if keypair.name() != expected_name {
+        return Err(anyhow!(
+            "SPHINCS+ key name mismatch: the configuration expects {expected_name:?} but the key file {} contains {:?}.",
+            path.display(),
+            keypair.name()
+        ));
+    }
+    let probe = keypair.sign(HYBRID_KEY_PROBE_MESSAGE);
+    keypair
+        .to_public_key()
+        .verify(HYBRID_KEY_PROBE_MESSAGE, &probe)
+        .map_err(|e| {
+            anyhow!(
+                "SPHINCS+ key in {} failed its load-time self-check: a probe signature does not verify against the derived public key ({e}).",
+                path.display()
+            )
+        })?;
+    Ok(keypair)
 }
 
 fn load_config_from_str(s: &str) -> Result<Config> {
@@ -461,6 +543,7 @@ pub fn load_config(config_path: Option<&Path>, allow_oobe: bool) -> Result<Confi
         load_config_from_str(&text)?
     };
     config.load_configured_hybrid_keypair()?;
+    config.load_configured_sphincs_keypair()?;
     Ok(config)
 }
 

@@ -890,6 +890,15 @@ enum ArtifactCommand {
         #[arg(long)]
         version: String,
         file: PathBuf,
+        /// Provenance: the derivation that produced the artifact.
+        #[arg(long)]
+        provenance_drv: Option<String>,
+        /// Provenance: the store path the artifact was built to.
+        #[arg(long)]
+        provenance_store_path: Option<String>,
+        /// Provenance: the system the artifact was built for.
+        #[arg(long)]
+        provenance_system: Option<String>,
     },
     /// Download an artifact.
     #[command(name = "pull", disable_version_flag = true)]
@@ -1147,9 +1156,18 @@ async fn cmd_use(cache_ref: CacheRef) -> Result<()> {
     let substituter = cache_config
         .substituter_endpoint
         .ok_or_else(|| anyhow!("The server did not tell us where the binary cache endpoint is."))?;
-    let public_key = cache_config.public_key.ok_or_else(|| {
-        anyhow!("The server did not tell us which public key it uses. Is signing managed by the client?")
-    })?;
+    // Stock Nix trusts ONLY the classical key: in hybrid mode the
+    // advertised `public_key` is the hybrid key, which Nix rejects
+    // as a whole-set poison (REDERIVATION.md). `bunker use` writes
+    // `classical_public_key` when the server serves it, and never
+    // writes the hybrid key into nix.conf.
+    let public_key = cache_config
+        .classical_public_key
+        .clone()
+        .or_else(|| cache_config.public_key.clone())
+        .ok_or_else(|| {
+            anyhow!("The server did not tell us which public key it uses. Is signing managed by the client?")
+        })?;
     eprintln!(
         "Configuring Nix to use {:?} on {:?}:",
         cache.as_str(),
@@ -1226,6 +1244,9 @@ async fn cmd_artifact(command: ArtifactCommand) -> Result<()> {
             name,
             version,
             file,
+            provenance_drv,
+            provenance_store_path,
+            provenance_system,
         } => {
             let filename = file
                 .file_name()
@@ -1243,16 +1264,28 @@ async fn cmd_artifact(command: ArtifactCommand) -> Result<()> {
                     let _ = client.set_endpoint(endpoint);
                 }
             }
+            let provenance = ArtifactProvenance {
+                drv_path: provenance_drv,
+                store_path: provenance_store_path,
+                system: provenance_system,
+            };
             let info = ArtifactUploadRequest {
                 cache: cache.clone(),
                 name: name.clone(),
                 version: version.clone(),
                 filename: filename.clone(),
+                provenance: if provenance.is_empty() { None } else { Some(provenance) },
             };
-            client.upload_artifact(&info, &sha_hex, size, &file).await?;
+            let response = client.upload_artifact(&info, &sha_hex, size, &file).await?;
             println!("Uploaded {name} {version} ({filename})");
             println!("sha256: {sha_hex}");
             println!("size: {size} bytes");
+            if let Some(signature) = &response.signature {
+                println!("signature: {signature}");
+            }
+            if let Some(signature) = &response.sphincs_signature {
+                println!("sphincs-signature: {signature}");
+            }
             Ok(())
         }
         ArtifactCommand::Pull {
@@ -1273,8 +1306,14 @@ async fn cmd_artifact(command: ArtifactCommand) -> Result<()> {
                 file
             ))?;
             let dest = output.unwrap_or_else(|| PathBuf::from(&file));
+            let mut sig_headers: Vec<(String, String)> = Vec::new();
             let (resolved_version, etag, bytes) = {
                 let res = client.raw_http.get(url.clone()).send().await?;
+                for name in [BUNKER_ARTIFACT_SIGNATURE, BUNKER_ARTIFACT_SPHINCS_SIGNATURE, BUNKER_ARTIFACT_PROVENANCE] {
+                    if let Some(v) = res.headers().get(name).and_then(|v| v.to_str().ok()) {
+                        sig_headers.push((name.to_string(), v.to_string()));
+                    }
+                }
                 let resolved = res
                     .headers()
                     .get(BUNKER_ARTIFACT_VERSION)
@@ -1328,6 +1367,59 @@ async fn cmd_artifact(command: ArtifactCommand) -> Result<()> {
                     dest.display()
                 );
             }
+            // Signature verification (programme item 2): when the
+            // cache's classical key is known (from cache-config's
+            // `classical_public_key`, falling back to `public_key`
+            // in classical-only mode), a signature is REQUIRED and
+            // must verify; the SPHINCS+ arm is required whenever
+            // the server advertises a SPHINCS+ key. Verification
+            // selects the message version by header presence and
+            // fails closed in both directions.
+            {
+                let header = |n: &str| sig_headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
+                match client.get_cache_config(&cache).await {
+                    Ok(cfg) => {
+                        let classical_key = cfg.classical_public_key.clone().or_else(|| cfg.public_key.clone());
+                        let provenance: Option<ArtifactProvenance> = header(BUNKER_ARTIFACT_PROVENANCE)
+                            .map(|s| serde_json::from_str(&s))
+                            .transpose()
+                            .map_err(|e| anyhow!("Unparseable artifact provenance header: {e}"))?;
+                        if let Some(key) = &classical_key {
+                            let signature = header(BUNKER_ARTIFACT_SIGNATURE).ok_or_else(|| {
+                                anyhow!("Artifact signature verification failed: the server served no signature for a cache whose key is known. The download was discarded; nothing was written to {}.", dest.display())
+                            })?;
+                            let public = bunker_common::NixPublicKey::from_str(key)
+                                .map_err(|e| anyhow!("Invalid cache public key from cache-config: {e}"))?;
+                            let message = match &provenance {
+                                Some(prov) => artifact_signature_message_v2(&name, &shown_version_for_sig(&version, &resolved_version), &file, &computed, bytes.len() as u64, prov),
+                                None => artifact_signature_message(&name, &shown_version_for_sig(&version, &resolved_version), &file, &computed, bytes.len() as u64),
+                            };
+                            public.verify(&message, &signature).map_err(|e| {
+                                anyhow!("Artifact signature verification failed: {e}. The download was discarded; nothing was written to {}.", dest.display())
+                            })?;
+                        }
+                        if let Some(sphincs_key) = &cfg.sphincs_public_key {
+                            let signature = header(BUNKER_ARTIFACT_SPHINCS_SIGNATURE).ok_or_else(|| {
+                                anyhow!("Artifact SPHINCS+ verification failed: the server advertises a SPHINCS+ key but served no SPHINCS+ signature. The download was discarded; nothing was written to {}.", dest.display())
+                            })?;
+                            let public = bunker_common::SlhDsaPublicKey::from_str(sphincs_key)
+                                .map_err(|e| anyhow!("Invalid SPHINCS+ public key from cache-config: {e}"))?;
+                            let message = artifact_signature_message_v3(&name, &shown_version_for_sig(&version, &resolved_version), &file, &computed, bytes.len() as u64, provenance.as_ref());
+                            public.verify(&message, &signature).map_err(|e| {
+                                anyhow!("Artifact SPHINCS+ verification failed: {e}. The download was discarded; nothing was written to {}.", dest.display())
+                            })?;
+                        } else if header(BUNKER_ARTIFACT_SPHINCS_SIGNATURE).is_some() {
+                            bail!("Artifact carries a SPHINCS+ signature but the cache-config advertises no SPHINCS+ key; refusing the download.");
+                        }
+                    }
+                    Err(e) => {
+                        if header(BUNKER_ARTIFACT_SIGNATURE).is_some() || header(BUNKER_ARTIFACT_SPHINCS_SIGNATURE).is_some() {
+                            bail!("Artifact is signed but its cache-config could not be fetched to verify it ({e}); refusing the download.");
+                        }
+                        eprintln!("warning: could not fetch cache-config ({e}); verifying the artifact digest only");
+                    }
+                }
+            }
             tokio::fs::write(&part_path, &bytes).await?;
             tokio::fs::rename(&part_path, &dest).await?;
             let shown_version = resolved_version.unwrap_or(version);
@@ -1353,6 +1445,12 @@ async fn cmd_artifact(command: ArtifactCommand) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// The version an artifact signature covers: the resolved version
+/// for a `latest` pull, else the requested one.
+fn shown_version_for_sig(requested: &str, resolved: &Option<String>) -> String {
+    resolved.clone().unwrap_or_else(|| requested.to_string())
 }
 
 fn parse_etag_digest(etag: &str) -> Option<String> {

@@ -28,6 +28,10 @@ pub struct CacheRow {
     pub created_at: i64,
     pub deleted_at: Option<i64>,
     pub retention_period: Option<i64>,
+    /// The cache's classical public key, recorded when the private
+    /// keypair moves to file custody (the `keypair` column is then
+    /// emptied and kept as the legacy-custody marker).
+    pub public_key: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +100,11 @@ pub struct ArtifactRow {
     pub content_type: String,
     pub created_at: i64,
     pub updated_at: i64,
+    pub signature: Option<String>,
+    pub sphincs_signature: Option<String>,
+    pub drv_path: Option<String>,
+    pub store_path: Option<String>,
+    pub system: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -123,7 +132,8 @@ CREATE TABLE IF NOT EXISTS cache (
   upstream_cache_key_names TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   deleted_at INTEGER,
-  retention_period INTEGER
+  retention_period INTEGER,
+  public_key TEXT
 );
 CREATE TABLE IF NOT EXISTS nar (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -186,6 +196,11 @@ CREATE TABLE IF NOT EXISTS artifact (
   content_type TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
+  signature TEXT,
+  sphincs_signature TEXT,
+  drv_path TEXT,
+  store_path TEXT,
+  system TEXT,
   UNIQUE (cache_id, name, version, filename)
 );
 CREATE TABLE IF NOT EXISTS artifact_latest (
@@ -225,11 +240,12 @@ fn cache_from_row(r: &rusqlite::Row) -> rusqlite::Result<CacheRow> {
         created_at: r.get(6)?,
         deleted_at: r.get(8)?,
         retention_period: r.get(9)?,
+        public_key: r.get(10)?,
     })
 }
 
 const CACHE_COLS: &str =
-    "id, name, keypair, is_public, store_dir, priority, created_at, upstream_cache_key_names, deleted_at, retention_period";
+    "id, name, keypair, is_public, store_dir, priority, created_at, upstream_cache_key_names, deleted_at, retention_period, public_key";
 
 fn nar_from_row(r: &rusqlite::Row) -> rusqlite::Result<NarRow> {
     Ok(NarRow {
@@ -279,11 +295,16 @@ fn artifact_from_row(r: &rusqlite::Row) -> rusqlite::Result<ArtifactRow> {
         content_type: r.get(7)?,
         created_at: r.get(8)?,
         updated_at: r.get(9)?,
+        signature: r.get(10)?,
+        sphincs_signature: r.get(11)?,
+        drv_path: r.get(12)?,
+        store_path: r.get(13)?,
+        system: r.get(14)?,
     })
 }
 
 const ARTIFACT_COLS: &str =
-    "id, cache_id, name, version, filename, size, sha256, content_type, created_at, updated_at";
+    "id, cache_id, name, version, filename, size, sha256, content_type, created_at, updated_at, signature, sphincs_signature, drv_path, store_path, system";
 
 impl Db {
     pub fn open(url: &str) -> Result<Self> {
@@ -320,6 +341,51 @@ impl Db {
     pub fn migrate(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch(SCHEMA)?;
+        apply_column_adds(&conn)?;
+        Ok(())
+    }
+
+    /// Every cache row, including soft-deleted ones (custody
+    /// migration must not lose a key because its cache is deleted).
+    pub fn list_caches_all(&self) -> Result<Vec<CacheRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!("SELECT {CACHE_COLS} FROM cache"))?;
+        let rows = stmt.query_map([], cache_from_row)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Records file custody for a cache: empties the keypair column
+    /// (kept as the legacy marker) and records the derived public key.
+    pub fn set_cache_file_custody(&self, id: i64, public_key: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE cache SET keypair = '', public_key = ?1 WHERE id = ?2",
+            params![public_key, id],
+        )?;
+        Ok(())
+    }
+
+    /// Records (or refreshes) an artifact's signatures and provenance.
+    pub fn update_artifact_signing(
+        &self,
+        id: i64,
+        signature: Option<&str>,
+        sphincs_signature: Option<&str>,
+        provenance: Option<&bunker_common::api::ArtifactProvenance>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE artifact SET signature = ?1, sphincs_signature = ?2, drv_path = ?3, store_path = ?4, system = ?5, updated_at = ?6 WHERE id = ?7",
+            params![
+                signature,
+                sphincs_signature,
+                provenance.and_then(|p| p.drv_path.as_deref()),
+                provenance.and_then(|p| p.store_path.as_deref()),
+                provenance.and_then(|p| p.system.as_deref()),
+                now_secs(),
+                id
+            ],
+        )?;
         Ok(())
     }
 
@@ -351,11 +417,12 @@ impl Db {
         store_dir: &str,
         priority: i32,
         upstream: &[String],
+        public_key: Option<&str>,
     ) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let n = conn.execute(
-            "INSERT INTO cache (name, keypair, is_public, store_dir, priority, upstream_cache_key_names, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(name) DO NOTHING",
+            "INSERT INTO cache (name, keypair, is_public, store_dir, priority, upstream_cache_key_names, created_at, public_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(name) DO NOTHING",
             params![
                 name,
                 keypair,
@@ -363,7 +430,8 @@ impl Db {
                 store_dir,
                 priority,
                 serde_json::to_string(upstream)?,
-                now_secs()
+                now_secs(),
+                public_key
             ],
         )?;
         Ok(n > 0)
@@ -381,8 +449,10 @@ impl Db {
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         if let Some(v) = keypair {
+            // A re-key through the config API is a DB-custody write;
+            // any recorded file-custody public key no longer matches.
             conn.execute(
-                "UPDATE cache SET keypair = ?1 WHERE id = ?2",
+                "UPDATE cache SET keypair = ?1, public_key = NULL WHERE id = ?2",
                 params![v, id],
             )?;
         }
@@ -874,14 +944,20 @@ impl Db {
         size: i64,
         sha256: &[u8],
         content_type: &str,
+        signature: Option<&str>,
+        sphincs_signature: Option<&str>,
+        provenance: Option<&bunker_common::api::ArtifactProvenance>,
     ) -> Result<i64> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let now = now_secs();
         tx.execute(
-            "INSERT INTO artifact (cache_id, name, version, filename, size, sha256, content_type, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
-            params![cache_id, name, version, filename, size, sha256, content_type, now],
+            "INSERT INTO artifact (cache_id, name, version, filename, size, sha256, content_type, created_at, updated_at, signature, sphincs_signature, drv_path, store_path, system)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![cache_id, name, version, filename, size, sha256, content_type, now, signature, sphincs_signature,
+                provenance.and_then(|p| p.drv_path.as_deref()),
+                provenance.and_then(|p| p.store_path.as_deref()),
+                provenance.and_then(|p| p.system.as_deref())],
         )?;
         let id = tx.last_insert_rowid();
         tx.execute(
@@ -897,7 +973,7 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let row = conn
             .query_row(
-                "SELECT a.id, a.cache_id, a.name, a.version, a.filename, a.size, a.sha256, a.content_type, a.created_at, a.updated_at
+                "SELECT a.id, a.cache_id, a.name, a.version, a.filename, a.size, a.sha256, a.content_type, a.created_at, a.updated_at, a.signature, a.sphincs_signature, a.drv_path, a.store_path, a.system
                  FROM artifact a JOIN artifact_latest l ON l.latest_artifact_id = a.id WHERE l.cache_id = ?1 AND l.name = ?2",
                 params![cache_id, name],
                 artifact_from_row,
@@ -1078,5 +1154,75 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM artifact_upload WHERE id = ?1", params![id])?;
         Ok(())
+    }
+}
+
+/// Idempotent column-add migrations: (table, column, DDL type).
+/// `migrate()` applies the fresh schema first, then adds any column
+/// an older database is missing. Shared by every schema change in
+/// this programme (custody, artifact signing, provenance).
+const COLUMN_ADDS: &[(&str, &str, &str)] = &[
+    ("cache", "public_key", "TEXT"),
+    ("artifact", "signature", "TEXT"),
+    ("artifact", "sphincs_signature", "TEXT"),
+    ("artifact", "drv_path", "TEXT"),
+    ("artifact", "store_path", "TEXT"),
+    ("artifact", "system", "TEXT"),
+];
+
+fn apply_column_adds(conn: &Connection) -> Result<()> {
+    for (table, column, ddl) in COLUMN_ADDS {
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let existing: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        if !existing.iter().any(|c| c == column) {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ddl}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Item 4's property, as a round-trip check: a pre-port database
+    /// (old shape, no new columns) migrates in place — old rows are
+    /// intact, the new columns are present, and a second migrate is
+    /// a no-op.
+    #[test]
+    fn column_add_migration_round_trip_preserves_old_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Pre-port shape: the SCHEMA as it stood before this programme.
+        conn.execute_batch(
+            "CREATE TABLE cache (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
+               keypair TEXT NOT NULL, is_public INTEGER NOT NULL, store_dir TEXT NOT NULL,
+               priority INTEGER NOT NULL, upstream_cache_key_names TEXT NOT NULL,
+               created_at INTEGER NOT NULL, deleted_at INTEGER, retention_period INTEGER);
+             CREATE TABLE artifact (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, cache_id INTEGER NOT NULL,
+               name TEXT NOT NULL, version TEXT NOT NULL, filename TEXT NOT NULL,
+               size INTEGER NOT NULL, sha256 BLOB NOT NULL, content_type TEXT NOT NULL,
+               created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+               UNIQUE (cache_id, name, version, filename));
+             INSERT INTO cache (name, keypair, is_public, store_dir, priority, upstream_cache_key_names, created_at)
+               VALUES ('oldcache', 'oldcache:AAAA', 1, '/nix/store', 40, '[]', 1);
+             INSERT INTO artifact (cache_id, name, version, filename, size, sha256, content_type, created_at, updated_at)
+               VALUES (1, 'app', '1.0.0', 'app.tar', 3, X'010203', 'application/x-tar', 1, 1);",
+        )
+        .unwrap();
+        let db = Db { conn: Mutex::new(conn) };
+        db.migrate().unwrap();
+        db.migrate().unwrap(); // idempotent
+        let cache = db.find_cache("oldcache").unwrap().expect("old cache row intact");
+        assert_eq!(cache.keypair, "oldcache:AAAA");
+        assert_eq!(cache.public_key, None);
+        let artifact = db.find_artifact(1, "app", "1.0.0", "app.tar").unwrap().expect("old artifact row intact");
+        assert_eq!(artifact.signature, None);
+        assert_eq!(artifact.size, 3);
+        db.heartbeat().unwrap();
     }
 }

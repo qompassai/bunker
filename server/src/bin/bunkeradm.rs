@@ -6,8 +6,10 @@ use clap::{Parser, Subcommand};
 
 use bunker_common::names::CacheNamePattern;
 use bunker_common::token::Token;
-use bunker_common::HybridKeypair;
-use bunker_server::config::{load_config, read_hybrid_keypair_file};
+use bunker_common::{HybridKeypair, SlhDsaKeypair};
+use bunker_server::config::{load_config, read_hybrid_keypair_file, read_sphincs_keypair_file};
+use bunker_server::custody::migrate_cache_keys;
+use bunker_server::db::Db;
 
 #[derive(Debug, Parser)]
 #[command(name = "bunkeradm", version, about = "Bunker server administration")]
@@ -35,6 +37,20 @@ enum Command {
         /// Path to the hybrid secret key file.
         secret_file: PathBuf,
     },
+    /// Generates a new SPHINCS+ (SLH-DSA) signing key and prints it to stdout.
+    GenerateSphincsKey {
+        /// Name of the key (e.g. `my-cache-sphincs-1`).
+        #[arg(long)]
+        name: String,
+    },
+    /// Prints the SPHINCS+ public key for a SPHINCS+ secret key file.
+    ShowSphincsPublicKey {
+        /// Path to the SPHINCS+ secret key file.
+        secret_file: PathBuf,
+    },
+    /// Moves per-cache private keys from the database into 0600
+    /// files under the configured signing.cache-keys-dir.
+    MigrateCacheKeys,
 }
 
 #[derive(Debug, clap::Args)]
@@ -86,6 +102,34 @@ fn main() -> Result<()> {
         Command::ShowHybridPublicKey { secret_file } => {
             let keypair = read_hybrid_keypair_file(&secret_file)?;
             println!("{}", keypair.to_public_key().export());
+            Ok(())
+        }
+        Command::GenerateSphincsKey { name } => {
+            let keypair = SlhDsaKeypair::generate(&name)
+                .map_err(|e| anyhow!("Failed to generate SPHINCS+ key: {e}"))?;
+            println!("{}", keypair.export_keypair());
+            Ok(())
+        }
+        Command::ShowSphincsPublicKey { secret_file } => {
+            let keypair = read_sphincs_keypair_file(&secret_file)?;
+            println!("{}", keypair.to_public_key().export());
+            Ok(())
+        }
+        Command::MigrateCacheKeys => {
+            let config = load_config(opts.config.as_deref(), false)?;
+            let dir = config.signing.cache_keys_dir.clone().ok_or_else(|| {
+                anyhow!("signing.cache-keys-dir is not configured; set it before migrating cache keys")
+            })?;
+            let db = Db::open(&config.database.url)?;
+            db.migrate()?;
+            let report = migrate_cache_keys(&db, &dir)?;
+            for name in &report.moved {
+                println!("moved: {name}");
+            }
+            for name in &report.already_migrated {
+                println!("already in file custody: {name}");
+            }
+            println!("{} moved, {} already in file custody", report.moved.len(), report.already_migrated.len());
             Ok(())
         }
         Command::MakeToken(args) => {

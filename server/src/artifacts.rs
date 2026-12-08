@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use bunker_common::api::*;
 use bunker_common::names::CacheName;
 
-use crate::app::{auth_cache, require, AppState, ReqState, Result, ServerError};
+use crate::app::{auth_cache, require, sign_classical_for_cache, AppState, ReqState, Result, ServerError};
 use crate::db::ArtifactRow;
 use crate::storage::Download;
 
@@ -56,6 +56,72 @@ fn validate_address(name: &str, version: &str, filename: &str, allow_latest: boo
         )));
     }
     validate_filename(filename)
+}
+
+/// Validates declared provenance (follow-ons A4): printable ASCII,
+/// at most 512 chars, no line breaks — the values enter the signed
+/// message and an HTTP header, so framing safety is enforced here.
+fn validate_provenance(provenance: &ArtifactProvenance) -> Result<()> {
+    for (kind, value) in [
+        ("drv_path", &provenance.drv_path),
+        ("store_path", &provenance.store_path),
+        ("system", &provenance.system),
+    ] {
+        if let Some(value) = value {
+            let valid = !value.is_empty()
+                && value.chars().count() <= 512
+                && value.chars().all(|c| (' '..='~').contains(&c));
+            if !valid {
+                return Err(ServerError::request_error(anyhow!(
+                    "Invalid provenance {kind}: must be non-empty printable ASCII without line breaks, at most 512 characters"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn declared_provenance(info: &ArtifactUploadRequest) -> Option<ArtifactProvenance> {
+    info.provenance.clone().filter(|p| !p.is_empty())
+}
+
+fn provenance_of(artifact: &ArtifactRow) -> Option<ArtifactProvenance> {
+    let provenance = ArtifactProvenance {
+        drv_path: artifact.drv_path.clone(),
+        store_path: artifact.store_path.clone(),
+        system: artifact.system.clone(),
+    };
+    if provenance.is_empty() { None } else { Some(provenance) }
+}
+
+/// The (classical, SPHINCS+) signatures for an artifact. The
+/// classical signature covers `bunker-artifact/2` when the artifact
+/// carries provenance and `bunker-artifact/1` when it does not, and
+/// is made with the cache's CLASSICAL key explicitly — never the
+/// hybrid key. The SPHINCS+ arm, when configured, covers
+/// `bunker-artifact/3`.
+fn sign_artifact(
+    state: &AppState,
+    cache: &crate::db::CacheRow,
+    name: &str,
+    version: &str,
+    filename: &str,
+    sha256_hex: &str,
+    size: u64,
+    provenance: Option<&ArtifactProvenance>,
+) -> Result<(String, Option<String>)> {
+    let message = match provenance {
+        Some(provenance) => artifact_signature_message_v2(name, version, filename, sha256_hex, size, provenance),
+        None => artifact_signature_message(name, version, filename, sha256_hex, size),
+    };
+    let classical = sign_classical_for_cache(state, cache, &message)?;
+    let sphincs = match state.config.sphincs_keypair() {
+        Some(keypair) => Some(keypair.sign(&artifact_signature_message_v3(
+            name, version, filename, sha256_hex, size, provenance,
+        ))),
+        None => None,
+    };
+    Ok((classical, sphincs))
 }
 
 fn content_type_for(filename: &str) -> &'static str {
@@ -106,6 +172,9 @@ pub async fn upload_artifact(
         })?
     };
     validate_address(&info.name, &info.version, &info.filename, false)?;
+    if let Some(provenance) = &info.provenance {
+        validate_provenance(provenance)?;
+    }
 
     let declared_sha: Option<String> = headers
         .get(BUNKER_ARTIFACT_SHA256)
@@ -247,6 +316,32 @@ pub async fn upload_artifact(
                 .map_err(ServerError::internal)?;
         }
         let _ = state.storage.delete_if_present(&temp_remote).await;
+        // Provenance/signature refresh, fail-closed: a request that
+        // declares provenance replaces the recorded provenance and
+        // is re-signed over it; a provenance-free re-upload never
+        // downgrades the recorded provenance or its signature. A
+        // legacy unsigned row is signed now.
+        let declared = declared_provenance(&info);
+        let recorded = provenance_of(&existing);
+        let (signature, sphincs_signature, effective) =
+            if declared.is_some() && declared != recorded {
+                let (sig, sph) = sign_artifact(
+                    &state, &cache, &existing.name, &existing.version, &existing.filename,
+                    &hex::encode(&existing.sha256), existing.size as u64, declared.as_ref(),
+                )?;
+                state.db.update_artifact_signing(existing.id, Some(&sig), sph.as_deref(), declared.as_ref())?;
+                (Some(sig), sph, declared)
+            } else if existing.signature.is_none() {
+                let (sig, sph) = sign_artifact(
+                    &state, &cache, &existing.name, &existing.version, &existing.filename,
+                    &hex::encode(&existing.sha256), existing.size as u64, recorded.as_ref(),
+                )?;
+                state.db.update_artifact_signing(existing.id, Some(&sig), sph.as_deref(), recorded.as_ref())?;
+                (Some(sig), sph, recorded)
+            } else {
+                (existing.signature.clone(), existing.sphincs_signature.clone(), recorded)
+            };
+        let _ = effective;
         state.db.set_artifact_upload_state(upload_id, "completed")?;
         return Ok(Json(ArtifactUploadResponse {
             cache: info.cache.clone(),
@@ -255,6 +350,8 @@ pub async fn upload_artifact(
             filename: existing.filename.clone(),
             sha256: hex::encode(&existing.sha256),
             size: existing.size as u64,
+            signature,
+            sphincs_signature,
         })
         .into_response());
     }
@@ -267,6 +364,11 @@ pub async fn upload_artifact(
         .is_some()
         && final_exists;
 
+    let declared = declared_provenance(&info);
+    let (signature, sphincs_signature) = sign_artifact(
+        &state, &cache, &info.name, &info.version, &info.filename,
+        &computed_hex, size, declared.as_ref(),
+    )?;
     state.db.insert_artifact_and_latest(
         cache.id,
         &info.name,
@@ -275,6 +377,9 @@ pub async fn upload_artifact(
         size as i64,
         &computed_sha,
         content_type_for(&info.filename),
+        Some(&signature),
+        sphincs_signature.as_deref(),
+        declared.as_ref(),
     )?;
     if dedup {
         let _ = state.storage.delete_if_present(&temp_remote).await;
@@ -294,6 +399,8 @@ pub async fn upload_artifact(
         filename: info.filename.clone(),
         sha256: computed_hex,
         size,
+        signature: Some(signature),
+        sphincs_signature,
     })
     .into_response())
 }
@@ -420,7 +527,19 @@ pub async fn download_artifact(
             None
         },
     };
-    let validators = validator_headers(&facts);
+    let mut validators = validator_headers(&facts);
+    if let Some(signature) = &artifact.signature {
+        validators.insert(BUNKER_ARTIFACT_SIGNATURE, HeaderValue::from_str(signature).unwrap());
+    }
+    if let Some(signature) = &artifact.sphincs_signature {
+        validators.insert(BUNKER_ARTIFACT_SPHINCS_SIGNATURE, HeaderValue::from_str(signature).unwrap());
+    }
+    if let Some(provenance) = provenance_of(&artifact) {
+        validators.insert(
+            BUNKER_ARTIFACT_PROVENANCE,
+            HeaderValue::from_str(&serde_json::to_string(&provenance).unwrap()).unwrap(),
+        );
+    }
     let headers = request.headers();
 
     // If-None-Match is evaluated before Range.

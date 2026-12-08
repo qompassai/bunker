@@ -10,5 +10,5 @@ pub mod token;
 
 pub use hash::Hash;
 pub use names::{CacheName, CacheNamePattern};
-pub use signing::{HybridKeypair, HybridPublicKey, NixKeypair, NixPublicKey};
+pub use signing::{HybridKeypair, HybridPublicKey, NixKeypair, NixPublicKey, SlhDsaKeypair, SlhDsaPublicKey};
 pub use token::{BunkerAccess, CachePermission, SignatureType, Token};
