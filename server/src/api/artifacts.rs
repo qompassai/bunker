@@ -64,6 +64,13 @@ const X_BUNKER_ARTIFACT_VERSION: HeaderName = HeaderName::from_static("x-bunker-
 const X_BUNKER_ARTIFACT_SIGNATURE: HeaderName =
     HeaderName::from_static("x-bunker-artifact-signature");
 
+/// The artifact provenance header (audit A4), carrying the
+/// artifact's recorded provenance as JSON — the exact values the
+/// artifact's signature binds, so a verifying client can check
+/// the signature over them.
+const X_BUNKER_ARTIFACT_PROVENANCE: HeaderName =
+    HeaderName::from_static("x-bunker-artifact-provenance");
+
 /// Cache-Control for versioned artifact URLs: the bytes behind
 /// a versioned URL never change, so clients may cache forever.
 const CACHE_CONTROL_VERSIONED: &str = "public, max-age=31536000, immutable";
@@ -255,6 +262,15 @@ struct ServeFacts {
     /// those responses carry no signature header, and a client
     /// verifying signatures refuses them.
     signature: Option<String>,
+
+    /// The artifact's provenance, recorded at upload time
+    /// (audit A4).
+    ///
+    /// `None` when the artifact was published without
+    /// provenance; those responses carry no provenance header,
+    /// and their signature is over the `bunker-artifact/1`
+    /// message.
+    provenance: Option<bunker::api::v1::artifacts::ArtifactProvenance>,
 }
 
 impl ServeFacts {
@@ -290,6 +306,7 @@ impl ServeFacts {
             size,
             digest,
             signature: artifact.signature.clone(),
+            provenance: crate::api::v1::artifacts::provenance_of(artifact),
         })
     }
 
@@ -320,6 +337,14 @@ impl ServeFacts {
         }
         if let Some(signature) = &self.signature {
             headers.insert(X_BUNKER_ARTIFACT_SIGNATURE, header_value(signature)?);
+        }
+        if let Some(provenance) = &self.provenance {
+            // The provenance values are validated printable
+            // ASCII at upload, so the JSON encoding is plain
+            // header-safe text.
+            let json = serde_json::to_string(provenance)
+                .map_err(|_| ServerError::from(ErrorKind::InternalServerError))?;
+            headers.insert(X_BUNKER_ARTIFACT_PROVENANCE, header_value(&json)?);
         }
         Ok(headers)
     }
@@ -780,6 +805,7 @@ mod tests {
             name: name.to_owned(),
             version: version.to_owned(),
             filename: filename.to_owned(),
+            provenance: None,
         };
         upload_artifact_inner(
             &rig.db,
@@ -1343,6 +1369,113 @@ mod tests {
             &signature,
         )
         .expect("served signature must verify against the cache public key");
+
+        tokio::fs::remove_dir_all(&rig.root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn serves_provenance_header_bound_by_the_signature() {
+        // Validation (audit A4): the download of a
+        // provenance-bearing artifact carries the provenance
+        // header, the header decodes to exactly the provenance
+        // declared at upload, and the served signature verifies
+        // over it — provenance round-trips publish → fetch and
+        // verifies with the signature.
+        use bunker::api::v1::artifacts::{
+            verify_artifact_signature_v2, ArtifactProvenance,
+        };
+
+        let rig = rig("provenance-header", false).await;
+        let declared = ArtifactProvenance {
+            drv_path: Some("/nix/store/aaaa-widget-1.0.0.drv".to_owned()),
+            store_path: Some("/nix/store/bbbb-widget-1.0.0".to_owned()),
+            system: Some("x86_64-linux".to_owned()),
+        };
+        let upload_request = bunker::api::v1::artifacts::ArtifactUploadRequest {
+            cache: cache_name(),
+            name: "widget".to_owned(),
+            version: "1.0.0".to_owned(),
+            filename: FILENAME.to_owned(),
+            provenance: Some(declared.clone()),
+        };
+        upload_artifact_inner(
+            &rig.db,
+            &rig.storage,
+            &push_auth(),
+            &UploadParams {
+                request: &upload_request,
+                expected_sha256: None,
+                expected_size: None,
+                max_size: 1 << 30,
+                cache_keys_dir: None,
+            },
+            Body::from(BODY),
+        )
+        .await
+        .unwrap();
+
+        let cache = cache_name();
+        let (response, _) = serve(
+            &rig,
+            &pull_auth(),
+            &request(&cache, "widget", "1.0.0", FILENAME),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let provenance_header = response
+            .headers()
+            .get(X_BUNKER_ARTIFACT_PROVENANCE)
+            .expect("provenance-bearing artifact must serve a provenance header")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let served: ArtifactProvenance =
+            serde_json::from_str(&provenance_header).unwrap();
+        assert_eq!(served, declared);
+
+        let signature = response
+            .headers()
+            .get(X_BUNKER_ARTIFACT_SIGNATURE)
+            .expect("signed artifact must serve a signature header")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        verify_artifact_signature_v2(
+            &rig.public_key,
+            "widget",
+            "1.0.0",
+            FILENAME,
+            &sha256_hex(BODY),
+            BODY.len() as u64,
+            &served,
+            &signature,
+        )
+        .expect("served signature must verify over the served provenance");
+
+        tokio::fs::remove_dir_all(&rig.root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn serves_no_provenance_header_without_provenance() {
+        // Validation (audit A4): an artifact published without
+        // provenance serves no provenance header — the header's
+        // absence is the signal that the /1 message applies.
+        let rig = rig("provenance-header-absent", false).await;
+        upload(&rig, "widget", "1.0.0", FILENAME, BODY).await;
+
+        let cache = cache_name();
+        let (response, _) = serve(
+            &rig,
+            &pull_auth(),
+            &request(&cache, "widget", "1.0.0", FILENAME),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(X_BUNKER_ARTIFACT_PROVENANCE).is_none());
 
         tokio::fs::remove_dir_all(&rig.root).await.ok();
     }

@@ -60,6 +60,29 @@ pub async fn run_garbage_collection_once(config: Config) -> Result<()> {
     run_reap_orphan_nars(&state).await?;
     run_reap_orphan_chunks(&state).await?;
     run_reap_expired_artifact_uploads(&state).await?;
+    run_artifact_retention(&state).await?;
+
+    Ok(())
+}
+
+/// Runs one artifact retention pass (audit A3) as a garbage
+/// collection step.
+///
+/// The pass itself is per-cache fail-soft (see
+/// [`crate::artifact_retention`]); this step only resolves the
+/// server's database, storage and `[artifacts]` defaults for
+/// it.
+#[instrument(skip_all)]
+async fn run_artifact_retention(state: &State) -> Result<()> {
+    let db = state.database().await?;
+    let storage = state.storage().await?;
+
+    crate::artifact_retention::run_artifact_retention_gc(
+        db,
+        storage.as_ref().as_ref(),
+        &state.config.artifacts,
+    )
+    .await;
 
     Ok(())
 }

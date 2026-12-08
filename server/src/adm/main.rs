@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use enum_as_inner::EnumAsInner;
 
 use bunker_server::config;
+use command::artifact_retention::{self, ArtifactRetention};
 use command::generate_hybrid_key::{self, GenerateHybridKey};
 use command::make_token::{self, MakeToken};
 use command::migrate_cache_keys::{self, MigrateCacheKeys};
@@ -28,6 +29,7 @@ pub struct Opts {
 
 #[derive(Debug, Subcommand, EnumAsInner)]
 pub enum Command {
+    ArtifactRetention(ArtifactRetention),
     GenerateHybridKey(GenerateHybridKey),
     MakeToken(MakeToken),
     MigrateCacheKeys(MigrateCacheKeys),
@@ -48,6 +50,10 @@ async fn main() -> Result<()> {
         Command::MakeToken(_) => {
             let config = config::load_config(opts.config.as_deref(), false).await?;
             make_token::run(config, opts).await?
+        }
+        Command::ArtifactRetention(args) => {
+            let config = config::load_config(opts.config.as_deref(), false).await?;
+            artifact_retention::run(config, &args).await?
         }
         Command::MigrateCacheKeys(args) => {
             let config = config::load_config(opts.config.as_deref(), false).await?;

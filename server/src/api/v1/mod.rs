@@ -12,8 +12,16 @@ pub(crate) fn get_router() -> Router {
     Router::new()
         .route("/_api/v1/artifacts", put(artifacts::upload_artifact))
         .route(
+            "/_api/v1/artifacts/:cache",
+            get(artifacts::list_artifact_names),
+        )
+        .route(
+            "/_api/v1/artifacts/:cache/:name",
+            get(artifacts::list_artifacts),
+        )
+        .route(
             "/_api/v1/artifacts/:cache/:name/:version/:file",
-            delete(artifacts::delete_artifact),
+            delete(artifacts::delete_artifact).patch(artifacts::set_artifact_pinned),
         )
         .route(
             "/_api/v1/get-missing-paths",

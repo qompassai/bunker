@@ -185,6 +185,11 @@ async fn migration_up_down_round_trip() {
         .find(|m| m.name() == "m20261208_000001_add_artifact_signature")
         .expect("artifact signature migration must be registered");
     signature_migration.up(&manager).await.unwrap();
+    let provenance_migration = migrations
+        .iter()
+        .find(|m| m.name() == "m20261208_000003_add_artifact_provenance")
+        .expect("artifact provenance migration must be registered");
+    provenance_migration.up(&manager).await.unwrap();
     let names = table_names(&db).await;
     for table in ["artifact", "artifact_latest", "artifact_upload"] {
         assert!(

@@ -19,6 +19,14 @@
 //! `push` permission on the target cache for an upload, and
 //! the `delete` permission for a delete.
 //!
+//! The module also holds the discovery endpoints (audit A2):
+//! `GET /_api/v1/artifacts/:cache` indexes the cache's artifact
+//! names and `GET /_api/v1/artifacts/:cache/:name` lists one
+//! name's artifacts, both under the `pull` permission downloads
+//! already use; and the retention pin endpoint (audit A3),
+//! `PATCH /_api/v1/artifacts/:cache/:name/:version/:file`,
+//! under the `configure_cache` permission.
+//!
 //! The upload is recorded in `artifact_upload` before the first
 //! body byte is stored, the body is streamed to a temporary
 //! storage key while its SHA-256 digest and byte count are
@@ -29,18 +37,21 @@
 //! the computed digest alone; user input never enters a storage
 //! path.
 
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::anyhow;
 use axum::body::Body;
-use axum::extract::{Extension, Path};
+use axum::extract::{Extension, Path, Query};
 use axum::http::HeaderMap;
 use axum::Json;
 use bunker::api::v1::artifacts::{
-    artifact_signature_message, ArtifactUploadRequest, ArtifactUploadResponse,
-    BUNKER_ARTIFACT_INFO, BUNKER_ARTIFACT_SHA256, BUNKER_ARTIFACT_SIZE,
+    artifact_signature_message, artifact_signature_message_v2, ArtifactIndexResponse,
+    ArtifactListEntry, ArtifactListResponse, ArtifactNameSummary, ArtifactPinRequest,
+    ArtifactProvenance, ArtifactUploadRequest, ArtifactUploadResponse, BUNKER_ARTIFACT_INFO,
+    BUNKER_ARTIFACT_SHA256, BUNKER_ARTIFACT_SIZE,
 };
 use bunker::cache::CacheName;
 use bunker::signing::NixKeypair;
@@ -50,8 +61,8 @@ use futures::StreamExt;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, FromQueryResult,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use sha2::{Digest, Sha256};
 use tokio_util::io::StreamReader;
@@ -81,6 +92,10 @@ pub(crate) const MAX_VERSION_LEN: usize = 64;
 ///
 /// Mirrors the `artifact.filename` column width (`varchar(128)`).
 pub(crate) const MAX_FILENAME_LEN: usize = 128;
+
+/// Maximum length of one provenance field, in characters
+/// (audit A4).
+pub(crate) const MAX_PROVENANCE_FIELD_LEN: usize = 512;
 
 /// How long an upload row is kept before it is considered stale.
 ///
@@ -359,20 +374,6 @@ async fn receive_and_store(
         }
     }
 
-    // Sign the artifact's identity and the digest of the bytes
-    // actually received, with the cache's classical keypair. The
-    // signature is recorded on the artifact row and served with
-    // the download, so a client can verify it against the cache's
-    // public key instead of trusting the digest this same server
-    // declares (audit A1 / census S-1).
-    let signature = keypair.sign(&artifact_signature_message(
-        &request.name,
-        &request.version,
-        &request.filename,
-        &hex::encode(sha256),
-        size,
-    ));
-
     let final_key = artifact_key(cache_id, &sha256);
 
     // Re-uploads are resolved before any state changes: identical
@@ -409,12 +410,39 @@ async fn receive_and_store(
             move_object(storage, &temp_key, &final_key).await?;
         }
 
-        // Backfill the signature for an artifact recorded before
-        // artifact signing existed (or signed under a rotated
-        // key): the content is identical by the check above, so
-        // the fresh signature covers the same message.
+        // The recorded signature is refreshed over the
+        // artifact's effective provenance (audit A4): a request
+        // that declares provenance replaces the recorded
+        // provenance and is re-signed over the new one; a
+        // request that declares none is re-signed over the
+        // recorded provenance. Either way the refresh covers
+        // the two cases the refresh exists for — an artifact
+        // recorded before signing existed, and one signed under
+        // a rotated key — and the signature always binds the
+        // provenance the row carries when this returns.
         let mut existing = existing;
-        if existing.signature.as_deref() != Some(signature.as_str()) {
+        let declared = declared_provenance(request);
+        let effective = declared.clone().or_else(|| provenance_of(&existing));
+        let signature = sign_artifact(
+            keypair,
+            request,
+            &hex::encode(sha256),
+            size,
+            effective.as_ref(),
+        );
+        if declared.is_some() && provenance_of(&existing) != declared {
+            let declared = declared.expect("checked by the condition");
+            let mut update: artifact::ActiveModel = existing.clone().into();
+            update.provenance_drv_path = Set(declared.drv_path);
+            update.provenance_store_path = Set(declared.store_path);
+            update.provenance_system = Set(declared.system);
+            update.signature = Set(Some(signature));
+            update.updated_at = Set(now);
+            existing = update
+                .update(database)
+                .await
+                .map_err(ServerError::database_error)?;
+        } else if existing.signature.as_deref() != Some(signature.as_str()) {
             let mut update: artifact::ActiveModel = existing.clone().into();
             update.signature = Set(Some(signature));
             update.updated_at = Set(now);
@@ -438,6 +466,22 @@ async fn receive_and_store(
     let object_present =
         digest_exists.is_some() && storage.get_range(final_key.clone(), 0, 1).await.is_ok();
 
+    // Sign the artifact's identity, the digest of the bytes
+    // actually received, and — when the upload declares it —
+    // its provenance, with the cache's classical keypair. The
+    // signature is recorded on the artifact row and served with
+    // the download, so a client can verify it against the
+    // cache's public key instead of trusting the digest this
+    // same server declares (audit A1 / census S-1, A4).
+    let declared = declared_provenance(request);
+    let signature = sign_artifact(
+        keypair,
+        request,
+        &hex::encode(sha256),
+        size,
+        declared.as_ref(),
+    );
+
     // The artifact row and the `latest` pointer move together or
     // not at all, so `latest` can never name an artifact that was
     // not fully recorded.
@@ -454,6 +498,10 @@ async fn receive_and_store(
         size: Set(size as i64),
         sha256: Set(sha256.to_vec()),
         signature: Set(Some(signature)),
+        provenance_drv_path: Set(declared.as_ref().and_then(|p| p.drv_path.clone())),
+        provenance_store_path: Set(declared.as_ref().and_then(|p| p.store_path.clone())),
+        provenance_system: Set(declared.as_ref().and_then(|p| p.system.clone())),
+        pinned: Set(false),
         content_type: Set(artifact_content_type(&request.filename).to_owned()),
         created_at: Set(now),
         updated_at: Set(now),
@@ -606,20 +654,40 @@ pub(crate) async fn delete_artifact_inner(
         })
         .await?;
 
-    let txn = database
-        .begin()
-        .await
-        .map_err(ServerError::database_error)?;
-
     let artifact = Artifact::find()
         .filter(artifact::Column::CacheId.eq(cache.id))
         .filter(artifact::Column::Name.eq(name))
         .filter(artifact::Column::Version.eq(version))
         .filter(artifact::Column::Filename.eq(filename))
-        .one(&txn)
+        .one(database)
         .await
         .map_err(ServerError::database_error)?
         .ok_or_else(|| ServerError::from(ErrorKind::NotFound))?;
+
+    delete_artifact_record(database, storage, cache.id, &artifact).await
+}
+
+/// Deletes one recorded artifact: its row, its claim on the
+/// `latest` pointer, and — when no other artifact in the cache
+/// shares its digest — its stored object.
+///
+/// This is the one deletion path for recorded artifacts. The
+/// delete endpoint runs it after authorization and lookup;
+/// artifact retention ([`crate::artifact_retention`]) runs it
+/// for the artifacts its policy selects. Both inherit the same
+/// contract: the pointer never dangles onto a deleted row, and
+/// an object survives while any recorded artifact still
+/// references its digest (invariant I-6).
+pub(crate) async fn delete_artifact_record(
+    database: &DatabaseConnection,
+    storage: &dyn StorageBackend,
+    cache_id: i64,
+    artifact: &artifact::Model,
+) -> ServerResult<()> {
+    let txn = database
+        .begin()
+        .await
+        .map_err(ServerError::database_error)?;
 
     // Computed before any mutation: a stored digest that is
     // not 32 bytes is corruption, and the delete must fail
@@ -629,14 +697,14 @@ pub(crate) async fn delete_artifact_inner(
         .as_slice()
         .try_into()
         .map_err(|_| ServerError::from(ErrorKind::InternalServerError))?;
-    let object_key = artifact_key(cache.id, &digest);
+    let object_key = artifact_key(cache_id, &digest);
 
-    settle_latest_pointer(&txn, cache.id, &artifact).await?;
+    settle_latest_pointer(&txn, cache_id, artifact).await?;
 
     // The object is deleted only when this row was the digest's
     // last reference in the cache.
     let remaining_references = Artifact::find()
-        .filter(artifact::Column::CacheId.eq(cache.id))
+        .filter(artifact::Column::CacheId.eq(cache_id))
         .filter(artifact::Column::Sha256.eq(artifact.sha256.clone()))
         .filter(artifact::Column::Id.ne(artifact.id))
         .count(&txn)
@@ -659,9 +727,9 @@ pub(crate) async fn delete_artifact_inner(
         if let Err(e) = delete_file_if_present(storage, &object_key).await {
             tracing::warn!(
                 "Failed to delete the object of deleted artifact {} {} ({}): {}",
-                name,
-                version,
-                filename,
+                artifact.name,
+                artifact.version,
+                artifact.filename,
                 e
             );
         }
@@ -836,6 +904,64 @@ fn response_from(
         sha256: hex::encode(&artifact.sha256),
         size: artifact.size as u64,
         signature: artifact.signature.clone(),
+        provenance: provenance_of(artifact),
+    }
+}
+
+/// The provenance an upload request declares, normalized: a
+/// provenance whose fields are all absent declares nothing.
+fn declared_provenance(request: &ArtifactUploadRequest) -> Option<ArtifactProvenance> {
+    request.provenance.clone().filter(|p| !p.is_empty())
+}
+
+/// The provenance recorded on an artifact row, normalized the
+/// same way as [`declared_provenance`].
+pub(crate) fn provenance_of(artifact: &artifact::Model) -> Option<ArtifactProvenance> {
+    let provenance = ArtifactProvenance {
+        drv_path: artifact.provenance_drv_path.clone(),
+        store_path: artifact.provenance_store_path.clone(),
+        system: artifact.provenance_system.clone(),
+    };
+    if provenance.is_empty() {
+        None
+    } else {
+        Some(provenance)
+    }
+}
+
+/// Signs an artifact's identity and digest with the cache's
+/// classical keypair (audit A1): over the provenance-binding
+/// `bunker-artifact/2` message when the artifact carries
+/// provenance, over `bunker-artifact/1` when it does not
+/// (audit A4).
+///
+/// Which message is signed is a property of the artifact — its
+/// recorded provenance — and the download serves that same
+/// provenance alongside the signature, so signer and verifier
+/// cannot drift apart about which shape applies.
+fn sign_artifact(
+    keypair: &NixKeypair,
+    request: &ArtifactUploadRequest,
+    sha256_hex: &str,
+    size: u64,
+    provenance: Option<&ArtifactProvenance>,
+) -> String {
+    match provenance {
+        Some(provenance) => keypair.sign(&artifact_signature_message_v2(
+            &request.name,
+            &request.version,
+            &request.filename,
+            sha256_hex,
+            size,
+            provenance,
+        )),
+        None => keypair.sign(&artifact_signature_message(
+            &request.name,
+            &request.version,
+            &request.filename,
+            sha256_hex,
+            size,
+        )),
     }
 }
 
@@ -887,6 +1013,59 @@ fn validate_upload_request(request: &ArtifactUploadRequest) -> ServerResult<()> 
             request.version
         ))
         .into());
+    }
+
+    if let Some(provenance) = &request.provenance {
+        validate_provenance(provenance)?;
+    }
+
+    Ok(())
+}
+
+/// Validates declared provenance (audit A4).
+///
+/// Provenance rides inside the newline-framed signed message
+/// and inside a response header, so its fields are held to a
+/// framing-safe discipline: non-empty when present, at most
+/// [`MAX_PROVENANCE_FIELD_LEN`] characters, and printable ASCII
+/// only — a range that excludes line breaks and control
+/// characters by construction. A field that could break the
+/// signed message's framing would let a publisher make the
+/// signature attest a different provenance than the one the
+/// listing and the download serve.
+fn validate_provenance(provenance: &ArtifactProvenance) -> ServerResult<()> {
+    for (field, value) in [
+        ("drv_path", &provenance.drv_path),
+        ("store_path", &provenance.store_path),
+        ("system", &provenance.system),
+    ] {
+        let Some(value) = value else {
+            continue;
+        };
+        if value.is_empty() {
+            return Err(ErrorKind::RequestError(anyhow!(
+                "Invalid provenance {}: must not be empty",
+                field
+            ))
+            .into());
+        }
+        if value.chars().count() > MAX_PROVENANCE_FIELD_LEN {
+            return Err(ErrorKind::RequestError(anyhow!(
+                "Invalid provenance {}: is {} characters, exceeding the maximum of {}",
+                field,
+                value.chars().count(),
+                MAX_PROVENANCE_FIELD_LEN
+            ))
+            .into());
+        }
+        if !value.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+            return Err(ErrorKind::RequestError(anyhow!(
+                "Invalid provenance {} {:?}: only printable ASCII without line breaks is allowed",
+                field,
+                value
+            ))
+            .into());
+        }
     }
 
     Ok(())
@@ -1031,6 +1210,371 @@ fn parse_expected_size(headers: &HeaderMap) -> ServerResult<Option<u64>> {
     Ok(Some(size))
 }
 
+/// Query parameters of the listing endpoints (audit A2).
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct ListQuery {
+    /// Maximum entries in this page.
+    pub(crate) limit: Option<u64>,
+
+    /// Entries to skip before this page.
+    pub(crate) offset: Option<u64>,
+
+    /// Name prefix filter (cache index only).
+    pub(crate) prefix: Option<String>,
+}
+
+/// The default page size of the listing endpoints.
+const DEFAULT_LIST_LIMIT: u64 = 100;
+
+/// The largest page the listing endpoints serve in one
+/// response. Pagination is explicit — a caller that wants
+/// more follows `next_offset` — so a page cap costs nothing
+/// but honesty.
+const MAX_LIST_LIMIT: u64 = 1000;
+
+/// Resolves a listing page: the limit, clamped to
+/// `1..=MAX_LIST_LIMIT`, and the offset.
+fn list_page(query: &ListQuery) -> (u64, u64) {
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_LIST_LIMIT)
+        .clamp(1, MAX_LIST_LIMIT);
+    (limit, query.offset.unwrap_or(0))
+}
+
+/// Builds the listing entry for one artifact row.
+///
+/// `latest_artifact_id` is the id the `latest` pointer for the
+/// artifact's name currently names, when a pointer exists.
+fn list_entry(
+    artifact: &artifact::Model,
+    latest_artifact_id: Option<i64>,
+) -> ServerResult<ArtifactListEntry> {
+    Ok(ArtifactListEntry {
+        name: artifact.name.clone(),
+        version: artifact.version.clone(),
+        filename: artifact.filename.clone(),
+        sha256: hex::encode(&artifact.sha256),
+        size: u64::try_from(artifact.size)
+            .map_err(|_| ServerError::from(ErrorKind::InternalServerError))?,
+        content_type: artifact.content_type.clone(),
+        signature: artifact.signature.clone(),
+        pinned: artifact.pinned,
+        is_latest: latest_artifact_id == Some(artifact.id),
+        provenance: provenance_of(artifact),
+        created_at: artifact.created_at.to_rfc3339(),
+    })
+}
+
+/// Lists one artifact name's recorded artifacts in a cache
+/// (audit A2).
+///
+/// `GET /_api/v1/artifacts/:cache/:name`
+///
+/// Authorization is the `pull` permission — the same one a
+/// download requires — so a token that can fetch artifacts can
+/// enumerate them, and a push-only token learns nothing about
+/// what the cache holds. Entries are newest recorded first,
+/// and the response carries the total and the next page's
+/// offset: a truncated listing is a typed fact, never a silent
+/// short list.
+#[instrument(skip_all, fields(cache_name, name))]
+pub(crate) async fn list_artifacts(
+    Extension(state): Extension<State>,
+    Extension(req_state): Extension<RequestState>,
+    Path((cache_name, name)): Path<(CacheName, String)>,
+    Query(query): Query<ListQuery>,
+) -> ServerResult<Json<ArtifactListResponse>> {
+    let database = state.database().await?;
+
+    Ok(Json(
+        list_artifacts_inner(database, &req_state.auth, &cache_name, &name, &query).await?,
+    ))
+}
+
+/// The listing itself, split from the HTTP plumbing so tests
+/// can drive it against a migrated database.
+pub(crate) async fn list_artifacts_inner(
+    database: &DatabaseConnection,
+    auth: &AuthState,
+    cache_name: &CacheName,
+    name: &str,
+    query: &ListQuery,
+) -> ServerResult<ArtifactListResponse> {
+    validate_field("name", name, MAX_NAME_LEN)?;
+
+    let cache = auth
+        .auth_cache(database, cache_name, |cache, permission| {
+            permission.require_pull()?;
+            Ok(cache)
+        })
+        .await?;
+
+    let (limit, offset) = list_page(query);
+
+    let total = Artifact::find()
+        .filter(artifact::Column::CacheId.eq(cache.id))
+        .filter(artifact::Column::Name.eq(name))
+        .count(database)
+        .await
+        .map_err(ServerError::database_error)?;
+
+    let rows = Artifact::find()
+        .filter(artifact::Column::CacheId.eq(cache.id))
+        .filter(artifact::Column::Name.eq(name))
+        .order_by_desc(artifact::Column::Id)
+        .limit(limit)
+        .offset(offset)
+        .all(database)
+        .await
+        .map_err(ServerError::database_error)?;
+
+    let latest_artifact_id = ArtifactLatest::find()
+        .filter(artifact_latest::Column::CacheId.eq(cache.id))
+        .filter(artifact_latest::Column::Name.eq(name))
+        .one(database)
+        .await
+        .map_err(ServerError::database_error)?
+        .map(|pointer| pointer.latest_artifact_id);
+
+    let mut artifacts = Vec::with_capacity(rows.len());
+    for row in &rows {
+        artifacts.push(list_entry(row, latest_artifact_id)?);
+    }
+
+    let next = offset + rows.len() as u64;
+    let next_offset = if next < total { Some(next) } else { None };
+
+    Ok(ArtifactListResponse {
+        cache: cache_name.clone(),
+        name: name.to_owned(),
+        artifacts,
+        total,
+        next_offset,
+    })
+}
+
+/// Indexes a cache's artifact names (audit A2).
+///
+/// `GET /_api/v1/artifacts/:cache`
+///
+/// The discovery surface the per-name listing hangs off: every
+/// artifact name in the cache with its version count, artifact
+/// count, total size, and the version its `latest` pointer
+/// resolves to. `?prefix=` narrows the index to names starting
+/// with the prefix. Authorization is the `pull` permission, as
+/// for the per-name listing.
+#[instrument(skip_all, fields(cache_name))]
+pub(crate) async fn list_artifact_names(
+    Extension(state): Extension<State>,
+    Extension(req_state): Extension<RequestState>,
+    Path(cache_name): Path<CacheName>,
+    Query(query): Query<ListQuery>,
+) -> ServerResult<Json<ArtifactIndexResponse>> {
+    let database = state.database().await?;
+
+    Ok(Json(
+        list_artifact_names_inner(database, &req_state.auth, &cache_name, &query).await?,
+    ))
+}
+
+/// One distinct artifact name, as selected by the index query.
+#[derive(Debug, FromQueryResult)]
+struct ArtifactNameRow {
+    name: String,
+}
+
+/// The index itself, split from the HTTP plumbing so tests can
+/// drive it against a migrated database.
+pub(crate) async fn list_artifact_names_inner(
+    database: &DatabaseConnection,
+    auth: &AuthState,
+    cache_name: &CacheName,
+    query: &ListQuery,
+) -> ServerResult<ArtifactIndexResponse> {
+    let prefix = query.prefix.as_deref().unwrap_or_default();
+    if !prefix.is_empty() {
+        validate_field("name prefix", prefix, MAX_NAME_LEN)?;
+    }
+
+    let cache = auth
+        .auth_cache(database, cache_name, |cache, permission| {
+            permission.require_pull()?;
+            Ok(cache)
+        })
+        .await?;
+
+    let (limit, offset) = list_page(query);
+
+    // The index is the enumeration of the cache's artifact
+    // names, so the distinct names are read whole and the page
+    // is cut from them after the prefix filter: `total` counts
+    // what the filter admits, and the aggregates below are
+    // computed for the page's names only.
+    let name_rows = Artifact::find()
+        .filter(artifact::Column::CacheId.eq(cache.id))
+        .select_only()
+        .column(artifact::Column::Name)
+        .group_by(artifact::Column::Name)
+        .order_by_asc(artifact::Column::Name)
+        .into_model::<ArtifactNameRow>()
+        .all(database)
+        .await
+        .map_err(ServerError::database_error)?;
+
+    let names: Vec<String> = name_rows
+        .into_iter()
+        .map(|row| row.name)
+        .filter(|name| prefix.is_empty() || name.starts_with(prefix))
+        .collect();
+    let total = names.len() as u64;
+    let page_names: Vec<String> = names
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .collect();
+
+    let mut summaries = Vec::with_capacity(page_names.len());
+    if !page_names.is_empty() {
+        let rows = Artifact::find()
+            .filter(artifact::Column::CacheId.eq(cache.id))
+            .filter(artifact::Column::Name.is_in(page_names.clone()))
+            .all(database)
+            .await
+            .map_err(ServerError::database_error)?;
+
+        let pointers = ArtifactLatest::find()
+            .filter(artifact_latest::Column::CacheId.eq(cache.id))
+            .filter(artifact_latest::Column::Name.is_in(page_names.clone()))
+            .all(database)
+            .await
+            .map_err(ServerError::database_error)?;
+        let latest_by_name: HashMap<String, i64> = pointers
+            .into_iter()
+            .map(|pointer| (pointer.name, pointer.latest_artifact_id))
+            .collect();
+
+        let mut by_name: HashMap<String, Vec<&artifact::Model>> = HashMap::new();
+        for row in &rows {
+            by_name.entry(row.name.clone()).or_default().push(row);
+        }
+
+        for name in &page_names {
+            let group = by_name.get(name).map(Vec::as_slice).unwrap_or(&[]);
+            let versions: HashSet<&str> =
+                group.iter().map(|row| row.version.as_str()).collect();
+            let total_size: i64 = group.iter().map(|row| row.size).sum();
+            let latest_version = latest_by_name
+                .get(name)
+                .and_then(|id| group.iter().find(|row| row.id == *id))
+                .map(|row| row.version.clone());
+            summaries.push(ArtifactNameSummary {
+                name: name.clone(),
+                versions: versions.len() as u64,
+                artifacts: group.len() as u64,
+                total_size: u64::try_from(total_size)
+                    .map_err(|_| ServerError::from(ErrorKind::InternalServerError))?,
+                latest_version,
+            });
+        }
+    }
+
+    let next = offset + summaries.len() as u64;
+    let next_offset = if next < total { Some(next) } else { None };
+
+    Ok(ArtifactIndexResponse {
+        cache: cache_name.clone(),
+        names: summaries,
+        total,
+        next_offset,
+    })
+}
+
+/// Sets an artifact's retention pin (audit A3).
+///
+/// `PATCH /_api/v1/artifacts/:cache/:name/:version/:file`
+///
+/// A pinned artifact is exempt from retention pruning however
+/// old it is and however many newer versions exist; unpinning
+/// returns it to the policy. Pinning is cache administration,
+/// so authorization is the `configure_cache` permission — the
+/// same one that sets the cache's retention policy. The
+/// response is the artifact's listing entry after the change.
+#[instrument(skip_all, fields(cache_name, name, version, filename))]
+pub(crate) async fn set_artifact_pinned(
+    Extension(state): Extension<State>,
+    Extension(req_state): Extension<RequestState>,
+    Path((cache_name, name, version, filename)): Path<(CacheName, String, String, String)>,
+    Json(payload): Json<ArtifactPinRequest>,
+) -> ServerResult<Json<ArtifactListEntry>> {
+    let database = state.database().await?;
+
+    Ok(Json(
+        set_artifact_pinned_inner(
+            database,
+            &req_state.auth,
+            &cache_name,
+            &name,
+            &version,
+            &filename,
+            payload.pinned,
+        )
+        .await?,
+    ))
+}
+
+/// The pin change itself, split from the HTTP plumbing so
+/// tests can drive it against a migrated database.
+pub(crate) async fn set_artifact_pinned_inner(
+    database: &DatabaseConnection,
+    auth: &AuthState,
+    cache_name: &CacheName,
+    name: &str,
+    version: &str,
+    filename: &str,
+    pinned: bool,
+) -> ServerResult<ArtifactListEntry> {
+    validate_artifact_tokens(name, version, filename)?;
+
+    let cache = auth
+        .auth_cache(database, cache_name, |cache, permission| {
+            permission.require_configure_cache()?;
+            Ok(cache)
+        })
+        .await?;
+
+    let artifact = Artifact::find()
+        .filter(artifact::Column::CacheId.eq(cache.id))
+        .filter(artifact::Column::Name.eq(name))
+        .filter(artifact::Column::Version.eq(version))
+        .filter(artifact::Column::Filename.eq(filename))
+        .one(database)
+        .await
+        .map_err(ServerError::database_error)?
+        .ok_or_else(|| ServerError::from(ErrorKind::NotFound))?;
+
+    let mut artifact = artifact;
+    if artifact.pinned != pinned {
+        let mut update: artifact::ActiveModel = artifact.clone().into();
+        update.pinned = Set(pinned);
+        update.updated_at = Set(Utc::now());
+        artifact = update
+            .update(database)
+            .await
+            .map_err(ServerError::database_error)?;
+    }
+
+    let latest_artifact_id = ArtifactLatest::find()
+        .filter(artifact_latest::Column::CacheId.eq(cache.id))
+        .filter(artifact_latest::Column::Name.eq(name))
+        .one(database)
+        .await
+        .map_err(ServerError::database_error)?
+        .map(|pointer| pointer.latest_artifact_id);
+
+    list_entry(&artifact, latest_artifact_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1123,6 +1667,7 @@ mod tests {
             name: name.to_owned(),
             version: version.to_owned(),
             filename: filename.to_owned(),
+            provenance: None,
         }
     }
 
@@ -2131,6 +2676,587 @@ mod tests {
         let rows = artifact_rows(&rig).await;
         assert_eq!(1, rows.len());
         assert_eq!(Some(signature), rows[0].signature);
+
+        tokio::fs::remove_dir_all(&rig.root).await.ok();
+    }
+
+    fn provenance() -> ArtifactProvenance {
+        ArtifactProvenance {
+            drv_path: Some("/nix/store/aaaa-widget-1.0.0.drv".to_owned()),
+            store_path: Some("/nix/store/bbbb-widget-1.0.0".to_owned()),
+            system: Some("x86_64-linux".to_owned()),
+        }
+    }
+
+    fn request_with_provenance(provenance: ArtifactProvenance) -> ArtifactUploadRequest {
+        let mut request = default_request();
+        request.provenance = Some(provenance);
+        request
+    }
+
+    /// An auth state whose token may configure the test cache.
+    fn configure_auth() -> AuthState {
+        let mut token = Token::new(
+            "artifact-tester".to_owned(),
+            &(Utc::now() + Duration::days(1)),
+        );
+        let cache = CacheName::new(CACHE_NAME.to_owned()).unwrap();
+        let permission = token.get_or_insert_permission_mut(cache.to_pattern());
+        permission.configure_cache = true;
+
+        let auth = AuthState::new();
+        auth.token.set(token).unwrap();
+        auth
+    }
+
+    fn no_query() -> ListQuery {
+        ListQuery {
+            limit: None,
+            offset: None,
+            prefix: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_with_provenance_records_it_and_signs_the_v2_message() {
+        // Validation (audit A4): an upload declaring provenance
+        // records it on the row, echoes it in the response, and
+        // its signature verifies over the provenance-binding
+        // message — and not over the provenance-free one.
+        use bunker::api::v1::artifacts::{
+            verify_artifact_signature, verify_artifact_signature_v2,
+        };
+
+        let rig = rig("provenance-upload").await;
+        let declared = provenance();
+        let response = upload(
+            &rig,
+            &push_auth(),
+            &request_with_provenance(declared.clone()),
+            Body::from(BODY),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.provenance.as_ref(), Some(&declared));
+        let signature = response.signature.clone().expect("upload must be signed");
+        verify_artifact_signature_v2(
+            &rig.public_key,
+            &response.name,
+            &response.version,
+            &response.filename,
+            &response.sha256,
+            response.size,
+            &declared,
+            &signature,
+        )
+        .unwrap();
+        assert!(verify_artifact_signature(
+            &rig.public_key,
+            &response.name,
+            &response.version,
+            &response.filename,
+            &response.sha256,
+            response.size,
+            &signature,
+        )
+        .is_err());
+
+        let rows = artifact_rows(&rig).await;
+        assert_eq!(1, rows.len());
+        assert_eq!(provenance_of(&rows[0]), Some(declared));
+
+        tokio::fs::remove_dir_all(&rig.root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn upload_rejects_provenance_that_breaks_the_signed_framing() {
+        // Adversarial (audit A4): a provenance field carrying a
+        // line break could smuggle extra lines into the signed
+        // message; an over-long field is out of bounds. Both
+        // are rejected before anything is recorded.
+        let rig = rig("provenance-framing").await;
+
+        let mut newline = provenance();
+        newline.system = Some("x86_64-linux\nforged".to_owned());
+        let result = upload(
+            &rig,
+            &push_auth(),
+            &request_with_provenance(newline),
+            Body::from(BODY),
+        )
+        .await;
+        assert!(result.is_err());
+
+        let mut overlong = provenance();
+        overlong.drv_path = Some("a".repeat(MAX_PROVENANCE_FIELD_LEN + 1));
+        let result = upload(
+            &rig,
+            &push_auth(),
+            &request_with_provenance(overlong),
+            Body::from(BODY),
+        )
+        .await;
+        assert!(result.is_err());
+
+        assert!(artifact_rows(&rig).await.is_empty());
+
+        tokio::fs::remove_dir_all(&rig.root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn reupload_without_provenance_keeps_the_recorded_provenance() {
+        // Validation (audit A4): re-uploading the same content
+        // without declaring provenance must not strip the
+        // provenance the artifact was published with — the
+        // recorded signature binds it, so stripping it would
+        // orphan the signature.
+        use bunker::api::v1::artifacts::verify_artifact_signature_v2;
+
+        let rig = rig("provenance-reupload-keep").await;
+        let declared = provenance();
+        upload(
+            &rig,
+            &push_auth(),
+            &request_with_provenance(declared.clone()),
+            Body::from(BODY),
+        )
+        .await
+        .unwrap();
+
+        let reuploaded = upload(&rig, &push_auth(), &default_request(), Body::from(BODY))
+            .await
+            .unwrap();
+        assert_eq!(reuploaded.provenance.as_ref(), Some(&declared));
+        verify_artifact_signature_v2(
+            &rig.public_key,
+            &reuploaded.name,
+            &reuploaded.version,
+            &reuploaded.filename,
+            &reuploaded.sha256,
+            reuploaded.size,
+            &declared,
+            reuploaded.signature.as_deref().unwrap(),
+        )
+        .unwrap();
+
+        tokio::fs::remove_dir_all(&rig.root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn reupload_with_new_provenance_replaces_and_resigns() {
+        // Validation (audit A4): re-uploading with a different
+        // declared provenance replaces the recorded provenance
+        // and re-signs over the new one.
+        use bunker::api::v1::artifacts::verify_artifact_signature_v2;
+
+        let rig = rig("provenance-reupload-replace").await;
+        upload(
+            &rig,
+            &push_auth(),
+            &request_with_provenance(provenance()),
+            Body::from(BODY),
+        )
+        .await
+        .unwrap();
+
+        let mut replacement = provenance();
+        replacement.store_path = Some("/nix/store/cccc-widget-1.0.0".to_owned());
+        let reuploaded = upload(
+            &rig,
+            &push_auth(),
+            &request_with_provenance(replacement.clone()),
+            Body::from(BODY),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(reuploaded.provenance.as_ref(), Some(&replacement));
+        verify_artifact_signature_v2(
+            &rig.public_key,
+            &reuploaded.name,
+            &reuploaded.version,
+            &reuploaded.filename,
+            &reuploaded.sha256,
+            reuploaded.size,
+            &replacement,
+            reuploaded.signature.as_deref().unwrap(),
+        )
+        .unwrap();
+
+        let rows = artifact_rows(&rig).await;
+        assert_eq!(1, rows.len());
+        assert_eq!(provenance_of(&rows[0]), Some(replacement));
+
+        tokio::fs::remove_dir_all(&rig.root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn listing_returns_exactly_the_published_set() {
+        // Validation (audit A2): the per-name listing returns
+        // exactly the artifacts published under that name,
+        // newest first, with the `latest` flag on the pointer's
+        // target; the cache index summarizes every name; other
+        // names' artifacts never leak in.
+        let rig = rig("listing-exact").await;
+        let cache = CacheName::new(CACHE_NAME.to_owned()).unwrap();
+
+        upload(&rig, &push_auth(), &default_request(), Body::from(BODY))
+            .await
+            .unwrap();
+        upload(
+            &rig,
+            &push_auth(),
+            &request("widget", "2.0.0", "widget_2.0.0_linux-x86_64.tar.gz"),
+            Body::from(BODY_V2),
+        )
+        .await
+        .unwrap();
+        upload(
+            &rig,
+            &push_auth(),
+            &request("gadget", "0.1.0", "gadget_0.1.0.tar.gz"),
+            Body::from(BODY),
+        )
+        .await
+        .unwrap();
+
+        let listing = list_artifacts_inner(
+            &rig.db,
+            &auth_with(false, true),
+            &cache,
+            "widget",
+            &no_query(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(listing.total, 2);
+        assert_eq!(listing.next_offset, None);
+        assert_eq!(listing.artifacts.len(), 2);
+        assert_eq!(listing.artifacts[0].version, "2.0.0");
+        assert!(listing.artifacts[0].is_latest);
+        assert_eq!(listing.artifacts[1].version, "1.0.0");
+        assert!(!listing.artifacts[1].is_latest);
+
+        // Pagination is explicit: a one-entry page names the
+        // next offset, and the next page completes the set.
+        let page1 = list_artifacts_inner(
+            &rig.db,
+            &auth_with(false, true),
+            &cache,
+            "widget",
+            &ListQuery {
+                limit: Some(1),
+                offset: None,
+                prefix: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(page1.artifacts.len(), 1);
+        assert_eq!(page1.next_offset, Some(1));
+        let page2 = list_artifacts_inner(
+            &rig.db,
+            &auth_with(false, true),
+            &cache,
+            "widget",
+            &ListQuery {
+                limit: Some(1),
+                offset: page1.next_offset,
+                prefix: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(page2.artifacts.len(), 1);
+        assert_eq!(page2.next_offset, None);
+        assert_ne!(page1.artifacts[0].version, page2.artifacts[0].version);
+
+        let index = list_artifact_names_inner(
+            &rig.db,
+            &auth_with(false, true),
+            &cache,
+            &no_query(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(index.total, 2);
+        let widget = index
+            .names
+            .iter()
+            .find(|summary| summary.name == "widget")
+            .unwrap();
+        assert_eq!(widget.versions, 2);
+        assert_eq!(widget.artifacts, 2);
+        assert_eq!(
+            widget.total_size,
+            (BODY.len() + BODY_V2.len()) as u64
+        );
+        assert_eq!(widget.latest_version.as_deref(), Some("2.0.0"));
+        let gadget = index
+            .names
+            .iter()
+            .find(|summary| summary.name == "gadget")
+            .unwrap();
+        assert_eq!(gadget.versions, 1);
+        assert_eq!(gadget.latest_version.as_deref(), Some("0.1.0"));
+
+        // The prefix filter narrows the index.
+        let filtered = list_artifact_names_inner(
+            &rig.db,
+            &auth_with(false, true),
+            &cache,
+            &ListQuery {
+                limit: None,
+                offset: None,
+                prefix: Some("gad".to_owned()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.names[0].name, "gadget");
+
+        tokio::fs::remove_dir_all(&rig.root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn listing_requires_the_pull_permission() {
+        // Adversarial (audit A2): a push-only token — and an
+        // anonymous caller — cannot enumerate a private cache's
+        // artifacts.
+        let rig = rig("listing-auth").await;
+        let cache = CacheName::new(CACHE_NAME.to_owned()).unwrap();
+
+        upload(&rig, &push_auth(), &default_request(), Body::from(BODY))
+            .await
+            .unwrap();
+
+        assert!(list_artifacts_inner(
+            &rig.db,
+            &push_auth(),
+            &cache,
+            "widget",
+            &no_query()
+        )
+        .await
+        .is_err());
+        assert!(list_artifact_names_inner(
+            &rig.db,
+            &push_auth(),
+            &cache,
+            &no_query()
+        )
+        .await
+        .is_err());
+        assert!(list_artifacts_inner(
+            &rig.db,
+            &AuthState::new(),
+            &cache,
+            "widget",
+            &no_query()
+        )
+        .await
+        .is_err());
+
+        tokio::fs::remove_dir_all(&rig.root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn pin_toggles_the_retention_exemption() {
+        // Validation (audit A3): pinning flips the artifact's
+        // pinned flag and the listing shows it; unpinning
+        // restores it.
+        let rig = rig("pin-toggle").await;
+        let cache = CacheName::new(CACHE_NAME.to_owned()).unwrap();
+        let filename = "widget_1.0.0_linux-x86_64.tar.gz";
+
+        upload(&rig, &push_auth(), &default_request(), Body::from(BODY))
+            .await
+            .unwrap();
+
+        let entry = set_artifact_pinned_inner(
+            &rig.db,
+            &configure_auth(),
+            &cache,
+            "widget",
+            "1.0.0",
+            filename,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(entry.pinned);
+
+        let rows = artifact_rows(&rig).await;
+        assert!(rows[0].pinned);
+
+        let entry = set_artifact_pinned_inner(
+            &rig.db,
+            &configure_auth(),
+            &cache,
+            "widget",
+            "1.0.0",
+            filename,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!entry.pinned);
+
+        tokio::fs::remove_dir_all(&rig.root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn pin_requires_the_configure_permission() {
+        // Adversarial (audit A3): neither a push token nor a
+        // pull token may pin — pinning is cache administration.
+        let rig = rig("pin-auth").await;
+        let cache = CacheName::new(CACHE_NAME.to_owned()).unwrap();
+        let filename = "widget_1.0.0_linux-x86_64.tar.gz";
+
+        upload(&rig, &push_auth(), &default_request(), Body::from(BODY))
+            .await
+            .unwrap();
+
+        for auth in [push_auth(), auth_with(false, true), delete_auth()] {
+            assert!(set_artifact_pinned_inner(
+                &rig.db,
+                &auth,
+                &cache,
+                "widget",
+                "1.0.0",
+                filename,
+                true,
+            )
+            .await
+            .is_err());
+        }
+
+        let rows = artifact_rows(&rig).await;
+        assert!(!rows[0].pinned);
+
+        tokio::fs::remove_dir_all(&rig.root).await.ok();
+    }
+
+    /// Sets the test cache's keep-last retention policy
+    /// directly on its row, as the cache-config API would.
+    async fn set_keep_last(rig: &Rig, keep_last: i32) {
+        cache::ActiveModel {
+            id: Set(rig.cache_id),
+            artifact_retention_keep_last: Set(Some(keep_last)),
+            ..Default::default()
+        }
+        .update(&rig.db)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retention_gc_prunes_exactly_the_eligible_set() {
+        // Validation (audit A3): with keep-last 1 in force, the
+        // GC retention pass prunes the two older versions and
+        // keeps the newest. The oldest version shares its
+        // digest with the newest, so its object survives the
+        // prune (invariant I-6); the middle version's object —
+        // referenced by nothing after the prune — is removed.
+        use crate::artifact_retention::run_artifact_retention_gc;
+        use crate::config::ArtifactsConfig;
+
+        let rig = rig("retention-gc").await;
+        upload(&rig, &push_auth(), &default_request(), Body::from(BODY))
+            .await
+            .unwrap();
+        upload(
+            &rig,
+            &push_auth(),
+            &request("widget", "2.0.0", "widget_2.0.0_linux-x86_64.tar.gz"),
+            Body::from(BODY_V2),
+        )
+        .await
+        .unwrap();
+        // Same bytes as 1.0.0 under a new version: one shared
+        // object, two rows.
+        upload(
+            &rig,
+            &push_auth(),
+            &request("widget", "3.0.0", "widget_3.0.0_linux-x86_64.tar.gz"),
+            Body::from(BODY),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored_object_count(&rig.root), 2);
+
+        set_keep_last(&rig, 1).await;
+        let report =
+            run_artifact_retention_gc(&rig.db, &rig.storage, &ArtifactsConfig::default()).await;
+
+        assert_eq!(report.pruned.len(), 1);
+        assert_eq!(report.pruned[0].1.len(), 2);
+
+        let rows = artifact_rows(&rig).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].version, "3.0.0");
+        // The shared object survived; the unshared one is gone.
+        assert_eq!(stored_object_count(&rig.root), 1);
+        // The pointer still names the surviving newest version.
+        assert_eq!(latest_pointer(&rig, "widget").await, Some(rows[0].id));
+
+        tokio::fs::remove_dir_all(&rig.root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn retention_gc_never_prunes_a_pinned_artifact() {
+        // Adversarial (audit A3): the oldest version is beyond
+        // keep-last, but it is pinned — the pass prunes the
+        // middle version only.
+        use crate::artifact_retention::run_artifact_retention_gc;
+        use crate::config::ArtifactsConfig;
+
+        let rig = rig("retention-gc-pinned").await;
+        let cache = CacheName::new(CACHE_NAME.to_owned()).unwrap();
+        upload(&rig, &push_auth(), &default_request(), Body::from(BODY))
+            .await
+            .unwrap();
+        upload(
+            &rig,
+            &push_auth(),
+            &request("widget", "2.0.0", "widget_2.0.0_linux-x86_64.tar.gz"),
+            Body::from(BODY_V2),
+        )
+        .await
+        .unwrap();
+        upload(
+            &rig,
+            &push_auth(),
+            &request("widget", "3.0.0", "widget_3.0.0_linux-x86_64.tar.gz"),
+            Body::from(BODY),
+        )
+        .await
+        .unwrap();
+
+        set_artifact_pinned_inner(
+            &rig.db,
+            &configure_auth(),
+            &cache,
+            "widget",
+            "1.0.0",
+            "widget_1.0.0_linux-x86_64.tar.gz",
+            true,
+        )
+        .await
+        .unwrap();
+
+        set_keep_last(&rig, 1).await;
+        run_artifact_retention_gc(&rig.db, &rig.storage, &ArtifactsConfig::default()).await;
+
+        let mut versions: Vec<String> = artifact_rows(&rig)
+            .await
+            .into_iter()
+            .map(|row| row.version)
+            .collect();
+        versions.sort();
+        assert_eq!(versions, vec!["1.0.0".to_owned(), "3.0.0".to_owned()]);
 
         tokio::fs::remove_dir_all(&rig.root).await.ok();
     }

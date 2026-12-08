@@ -2,7 +2,7 @@
 
 mod artifacts;
 mod binary_cache;
-mod v1;
+pub(crate) mod v1;
 
 use axum::{response::Html, routing::get, Router};
 

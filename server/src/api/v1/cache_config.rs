@@ -8,7 +8,8 @@ use crate::{RequestState, State};
 use anyhow::anyhow;
 use axum::extract::{Extension, Json, Path};
 use bunker::api::v1::cache_config::{
-    CacheConfig, CreateCacheRequest, KeypairConfig, RetentionPeriodConfig,
+    ArtifactRetentionConfig, CacheConfig, CreateCacheRequest, KeepLastConfig, KeypairConfig,
+    MaxAgeConfig, RetentionPeriodConfig,
 };
 use bunker::cache::CacheName;
 use bunker::signing::NixKeypair;
@@ -64,6 +65,27 @@ pub(crate) async fn get_cache_config(
     } else {
         RetentionPeriodConfig::Global
     };
+    // The artifact retention policy (audit A3) is served only
+    // when the cache carries one of its own: a cache without a
+    // per-cache policy serves exactly the config shape it
+    // served before the policy existed, and a consumer reads
+    // the absent field as "inherits the server defaults".
+    let artifact_retention = if cache.artifact_retention_keep_last.is_some()
+        || cache.artifact_retention_max_age_seconds.is_some()
+    {
+        Some(ArtifactRetentionConfig {
+            keep_last: Some(match cache.artifact_retention_keep_last {
+                Some(keep_last) => KeepLastConfig::Count(keep_last as u32),
+                None => KeepLastConfig::Global,
+            }),
+            max_age: Some(match cache.artifact_retention_max_age_seconds {
+                Some(max_age) => MaxAgeConfig::Seconds(max_age as u64),
+                None => MaxAgeConfig::Global,
+            }),
+        })
+    } else {
+        None
+    };
     Ok(Json(CacheConfig {
         substituter_endpoint: Some(req_state.substituter_endpoint(cache_name)?),
         api_endpoint: Some(req_state.api_endpoint()?),
@@ -75,6 +97,7 @@ pub(crate) async fn get_cache_config(
         priority: Some(cache.priority),
         upstream_cache_key_names: Some(cache.upstream_cache_key_names.0),
         retention_period: Some(retention_period_config),
+        artifact_retention,
     }))
 }
 #[instrument(skip_all, fields(cache_name, payload))]
@@ -142,6 +165,44 @@ pub(crate) async fn configure_cache(
         }
 
         modified = true;
+    }
+    if let Some(artifact_retention) = payload.artifact_retention {
+        // The artifact retention policy is retention
+        // configuration, so it takes the retention permission —
+        // the same split the path-info retention period uses:
+        // holding `configure_cache` alone does not entitle a
+        // token to decide what the cache keeps (audit A3).
+        permission.require_configure_cache_retention()?;
+
+        if let Some(keep_last) = artifact_retention.keep_last {
+            match keep_last {
+                KeepLastConfig::Global => {
+                    update.artifact_retention_keep_last = Set(None);
+                }
+                KeepLastConfig::Count(count) => {
+                    update.artifact_retention_keep_last = Set(Some(count.try_into().map_err(
+                        |_| ErrorKind::RequestError(anyhow!("Invalid artifact keep-last count")),
+                    )?));
+                }
+            }
+
+            modified = true;
+        }
+        if let Some(max_age) = artifact_retention.max_age {
+            match max_age {
+                MaxAgeConfig::Global => {
+                    update.artifact_retention_max_age_seconds = Set(None);
+                }
+                MaxAgeConfig::Seconds(seconds) => {
+                    update.artifact_retention_max_age_seconds =
+                        Set(Some(seconds.try_into().map_err(|_| {
+                            ErrorKind::RequestError(anyhow!("Invalid artifact max age"))
+                        })?));
+                }
+            }
+
+            modified = true;
+        }
     }
     if modified {
         Cache::update(update)

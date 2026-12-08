@@ -20,6 +20,7 @@
 
 pub mod access;
 mod api;
+pub mod artifact_retention;
 pub mod config;
 pub mod database;
 pub mod error;
