@@ -22,8 +22,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::config::ServerConfig;
 use crate::version::BUNKER_DISTRIBUTOR;
 use bunker::api::v1::artifacts::{
-    verify_artifact_signature, ArtifactUploadRequest, ArtifactUploadResponse,
-    BUNKER_ARTIFACT_INFO, BUNKER_ARTIFACT_SHA256, BUNKER_ARTIFACT_SIGNATURE, BUNKER_ARTIFACT_SIZE,
+    verify_artifact_signature, verify_artifact_signature_v2, ArtifactIndexResponse,
+    ArtifactListEntry, ArtifactListResponse, ArtifactPinRequest, ArtifactProvenance,
+    ArtifactUploadRequest, ArtifactUploadResponse, BUNKER_ARTIFACT_INFO,
+    BUNKER_ARTIFACT_PROVENANCE, BUNKER_ARTIFACT_SHA256, BUNKER_ARTIFACT_SIGNATURE,
+    BUNKER_ARTIFACT_SIZE,
 };
 use bunker::api::v1::cache_config::{CacheConfig, CreateCacheRequest};
 #[cfg(feature = "nix")]
@@ -341,6 +344,137 @@ impl ApiClient {
         }
     }
 
+    /// Lists one artifact name's recorded artifacts in a cache
+    /// (audit A2).
+    ///
+    /// You need the `pull` permission on the cache. The
+    /// response carries the page, the total count, and the next
+    /// page's offset when one exists — follow `next_offset`
+    /// until it is absent to enumerate the whole name.
+    pub async fn list_artifacts(
+        &self,
+        cache: &CacheName,
+        name: &str,
+        limit: Option<u64>,
+        offset: Option<u64>,
+    ) -> Result<ArtifactListResponse> {
+        validate_artifact_name(name)?;
+
+        let mut endpoint = self
+            .endpoint
+            .join(&format!("_api/v1/artifacts/{}/{}", cache, name))?;
+        {
+            let mut query = endpoint.query_pairs_mut();
+            if let Some(limit) = limit {
+                query.append_pair("limit", &limit.to_string());
+            }
+            if let Some(offset) = offset {
+                query.append_pair("offset", &offset.to_string());
+            }
+        }
+
+        let res = self
+            .client
+            .get(endpoint)
+            .header(USER_AGENT, HeaderValue::from_str(BUNKER_USER_AGENT)?)
+            .send()
+            .await?;
+
+        if res.status().is_success() {
+            let response = res.json().await?;
+            Ok(response)
+        } else {
+            let api_error = ApiError::try_from_response(res).await?;
+            Err(api_error.into())
+        }
+    }
+
+    /// Indexes a cache's artifact names (audit A2).
+    ///
+    /// You need the `pull` permission on the cache. `prefix`
+    /// narrows the index to names starting with it. Pagination
+    /// works as in [`ApiClient::list_artifacts`].
+    pub async fn list_artifact_names(
+        &self,
+        cache: &CacheName,
+        prefix: Option<&str>,
+        limit: Option<u64>,
+        offset: Option<u64>,
+    ) -> Result<ArtifactIndexResponse> {
+        if let Some(prefix) = prefix {
+            validate_artifact_name(prefix)?;
+        }
+
+        let mut endpoint = self
+            .endpoint
+            .join(&format!("_api/v1/artifacts/{}", cache))?;
+        {
+            let mut query = endpoint.query_pairs_mut();
+            if let Some(prefix) = prefix {
+                query.append_pair("prefix", prefix);
+            }
+            if let Some(limit) = limit {
+                query.append_pair("limit", &limit.to_string());
+            }
+            if let Some(offset) = offset {
+                query.append_pair("offset", &offset.to_string());
+            }
+        }
+
+        let res = self
+            .client
+            .get(endpoint)
+            .header(USER_AGENT, HeaderValue::from_str(BUNKER_USER_AGENT)?)
+            .send()
+            .await?;
+
+        if res.status().is_success() {
+            let response = res.json().await?;
+            Ok(response)
+        } else {
+            let api_error = ApiError::try_from_response(res).await?;
+            Err(api_error.into())
+        }
+    }
+
+    /// Sets an artifact's retention pin (audit A3).
+    ///
+    /// You need the `configure_cache` permission on the cache.
+    /// A pinned artifact is exempt from retention pruning;
+    /// unpinning returns it to the cache's retention policy.
+    /// Returns the artifact's listing entry after the change.
+    pub async fn set_artifact_pinned(
+        &self,
+        cache: &CacheName,
+        name: &str,
+        version: &str,
+        filename: &str,
+        pinned: bool,
+    ) -> Result<ArtifactListEntry> {
+        validate_artifact_address(name, version, filename)?;
+
+        let endpoint = self.endpoint.join(&format!(
+            "_api/v1/artifacts/{}/{}/{}/{}",
+            cache, name, version, filename
+        ))?;
+
+        let res = self
+            .client
+            .patch(endpoint)
+            .header(USER_AGENT, HeaderValue::from_str(BUNKER_USER_AGENT)?)
+            .json(&ArtifactPinRequest { pinned })
+            .send()
+            .await?;
+
+        if res.status().is_success() {
+            let entry = res.json().await?;
+            Ok(entry)
+        } else {
+            let api_error = ApiError::try_from_response(res).await?;
+            Err(api_error.into())
+        }
+    }
+
     /// Downloads an artifact from a cache to a local path.
     ///
     /// `version` may be `latest`, in which case the server
@@ -371,6 +505,11 @@ impl ApiClient {
     /// A1). A missing or invalid signature discards the download
     /// exactly like a digest mismatch. Without a public key the
     /// legacy digest-only verification applies.
+    ///
+    /// When the download serves the artifact's provenance
+    /// (audit A4), the signature must verify over the
+    /// provenance-binding message instead — the provenance is
+    /// part of what the signature attests.
     pub async fn download_artifact(
         &self,
         cache: &CacheName,
@@ -416,6 +555,16 @@ impl ApiClient {
         let served_signature = first
             .headers()
             .get(BUNKER_ARTIFACT_SIGNATURE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        // The provenance likewise (audit A4). It is kept as raw
+        // text here and parsed at verification time: only a
+        // verifying client depends on it, and for that client an
+        // unparseable provenance is a failed verification, never
+        // a silent fallback to the provenance-free message.
+        let served_provenance_json = first
+            .headers()
+            .get(BUNKER_ARTIFACT_PROVENANCE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
 
@@ -503,15 +652,41 @@ impl ApiClient {
                     ));
                 }
             };
-            if let Err(e) = verify_artifact_signature(
-                public_key,
-                name,
-                &served_version,
-                filename,
-                &expected_sha256,
-                bytes_written,
-                signature,
-            ) {
+            // Which message the signature must verify over is
+            // a property of the artifact: a download serving
+            // provenance was signed over the provenance-binding
+            // `bunker-artifact/2` message; one without, over
+            // `bunker-artifact/1` (audit A4). A served
+            // provenance that does not parse fails the
+            // verification — falling back to the /1 message
+            // would let a stripped or forged provenance pass.
+            let verification: Result<(), String> = match &served_provenance_json {
+                Some(text) => match serde_json::from_str::<ArtifactProvenance>(text) {
+                    Ok(provenance) => verify_artifact_signature_v2(
+                        public_key,
+                        name,
+                        &served_version,
+                        filename,
+                        &expected_sha256,
+                        bytes_written,
+                        &provenance,
+                        signature,
+                    )
+                    .map_err(|e| e.to_string()),
+                    Err(e) => Err(format!("the served provenance is not valid: {}", e)),
+                },
+                None => verify_artifact_signature(
+                    public_key,
+                    name,
+                    &served_version,
+                    filename,
+                    &expected_sha256,
+                    bytes_written,
+                    signature,
+                )
+                .map_err(|e| e.to_string()),
+            };
+            if let Err(e) = verification {
                 let _ = tokio::fs::remove_file(&part_path).await;
                 return Err(anyhow!(
                     "Artifact signature verification failed: {}. The download was discarded; nothing was written to {}.",
@@ -606,6 +781,27 @@ fn validate_artifact_address(name: &str, version: &str, filename: &str) -> Resul
 
     if filename == ".." || filename == "." {
         return Err(anyhow!("Invalid artifact filename {:?}", filename));
+    }
+
+    Ok(())
+}
+
+/// Rejects an artifact name (or name prefix) the server would
+/// reject, before a URL is built from it — the name discipline
+/// of [`validate_artifact_address`], for the listing endpoints
+/// that take a name without a version and filename.
+fn validate_artifact_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > MAX_ARTIFACT_NAME_LEN
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+    {
+        return Err(anyhow!(
+            "Invalid artifact name {:?}: use 1-{} characters from [A-Za-z0-9._+-]",
+            name,
+            MAX_ARTIFACT_NAME_LEN
+        ));
     }
 
     Ok(())
@@ -1031,6 +1227,198 @@ mod tests {
         assert!(!dest.exists());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A 200 response carrying a provenance header and a
+    /// signature over the provenance-binding message — the
+    /// shape a signing bunker server produces for a
+    /// provenance-bearing artifact (audit A4).
+    fn provenance_response(
+        body: &[u8],
+        keypair: &bunker::signing::NixKeypair,
+        name: &str,
+        version: &str,
+        filename: &str,
+        signed_provenance: &ArtifactProvenance,
+        served_provenance: &ArtifactProvenance,
+    ) -> Vec<u8> {
+        let sha256 = hex::encode(Sha256::digest(body));
+        let signature = keypair.sign(&bunker::api::v1::artifacts::artifact_signature_message_v2(
+            name,
+            version,
+            filename,
+            &sha256,
+            body.len() as u64,
+            signed_provenance,
+        ));
+        let provenance_json = serde_json::to_string(served_provenance).unwrap();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\netag: \"{}\"\r\nx-bunker-artifact-signature: {}\r\nx-bunker-artifact-provenance: {}\r\n\r\n",
+            body.len(),
+            sha256,
+            signature,
+            provenance_json
+        );
+        let mut response = head.into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
+    fn test_provenance() -> ArtifactProvenance {
+        ArtifactProvenance {
+            drv_path: Some("/nix/store/aaaa-widget-1.0.0.drv".to_owned()),
+            store_path: Some("/nix/store/bbbb-widget-1.0.0".to_owned()),
+            system: Some("x86_64-linux".to_owned()),
+        }
+    }
+
+    #[tokio::test]
+    async fn downloads_and_verifies_provenance_signature() {
+        // Validation: a provenance-bearing artifact whose
+        // signature verifies over the served provenance
+        // downloads successfully (audit A4).
+        let keypair = bunker::signing::NixKeypair::generate("test-cache").unwrap();
+        let public_key = keypair.export_public_key();
+        let provenance = test_provenance();
+        let server = fake_server(|_| {
+            vec![provenance_response(
+                BODY,
+                &keypair,
+                "widget",
+                "1.0.0",
+                "widget.tar.gz",
+                &provenance,
+                &provenance,
+            )]
+        })
+        .await;
+        let client = test_client(&server.base);
+        let dir = dest_dir("provenance-ok");
+        let dest = dir.join("widget.tar.gz");
+
+        let downloaded = client
+            .download_artifact(
+                &cache(),
+                "widget",
+                "1.0.0",
+                "widget.tar.gz",
+                &dest,
+                Some(&public_key),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(downloaded.bytes_written, BODY.len() as u64);
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), BODY);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn rejects_provenance_that_differs_from_signed() {
+        // Adversarial: the served provenance names a different
+        // build than the one the signature attests. The digest
+        // matches; the signature must not.
+        let keypair = bunker::signing::NixKeypair::generate("test-cache").unwrap();
+        let public_key = keypair.export_public_key();
+        let signed = test_provenance();
+        let mut served = signed.clone();
+        served.store_path = Some("/nix/store/cccc-widget-1.0.0-evil".to_owned());
+        let server = fake_server(|_| {
+            vec![provenance_response(
+                BODY,
+                &keypair,
+                "widget",
+                "1.0.0",
+                "widget.tar.gz",
+                &signed,
+                &served,
+            )]
+        })
+        .await;
+        let client = test_client(&server.base);
+        let dir = dest_dir("provenance-tampered");
+        let dest = dir.join("widget.tar.gz");
+
+        let err = client
+            .download_artifact(
+                &cache(),
+                "widget",
+                "1.0.0",
+                "widget.tar.gz",
+                &dest,
+                Some(&public_key),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{:?}", err).contains("signature verification failed"),
+            "{:?}",
+            err
+        );
+        assert!(!dest.exists());
+        assert!(!dir.join("widget.tar.gz.part").exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn lists_artifacts_from_server() {
+        // Validation: the listing endpoint's response parses
+        // into the typed listing, provenance included (A2/A4).
+        let body = serde_json::json!({
+            "cache": "test-cache",
+            "name": "widget",
+            "artifacts": [{
+                "name": "widget",
+                "version": "1.0.0",
+                "filename": "widget.tar.gz",
+                "sha256": "00".repeat(32),
+                "size": 42,
+                "content_type": "application/gzip",
+                "signature": null,
+                "pinned": true,
+                "is_latest": true,
+                "provenance": {"drv_path": "/nix/store/aaaa-widget-1.0.0.drv"},
+                "created_at": "2026-12-08T00:00:00Z"
+            }],
+            "total": 1,
+            "next_offset": null
+        })
+        .to_string();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut response = head.into_bytes();
+        response.extend_from_slice(body.as_bytes());
+
+        let server = fake_server(|_| vec![response]).await;
+        let client = test_client(&server.base);
+
+        let listing = client
+            .list_artifacts(&cache(), "widget", None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(listing.total, 1);
+        assert_eq!(listing.artifacts.len(), 1);
+        assert!(listing.artifacts[0].is_latest);
+        assert!(listing.artifacts[0].pinned);
+        assert_eq!(
+            listing.artifacts[0]
+                .provenance
+                .as_ref()
+                .unwrap()
+                .drv_path
+                .as_deref(),
+            Some("/nix/store/aaaa-widget-1.0.0.drv")
+        );
+        assert_eq!(listing.next_offset, None);
+
+        let requests = server.requests.lock().await;
+        assert!(requests[0].contains("GET /_api/v1/artifacts/test-cache/widget"));
     }
 
     #[test]
