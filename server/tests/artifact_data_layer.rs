@@ -176,8 +176,15 @@ async fn migration_up_down_round_trip() {
     }
     assert!(names.iter().any(|n| n == "cache"));
 
-    // Up again: the tables come back and accept rows.
+    // Up again: the tables come back and accept rows. Later
+    // migrations that alter these tables are re-applied on top, so
+    // the restored schema is the current one.
     migration.up(&manager).await.unwrap();
+    let signature_migration = migrations
+        .iter()
+        .find(|m| m.name() == "m20261208_000001_add_artifact_signature")
+        .expect("artifact signature migration must be registered");
+    signature_migration.up(&manager).await.unwrap();
     let names = table_names(&db).await;
     for table in ["artifact", "artifact_latest", "artifact_upload"] {
         assert!(
