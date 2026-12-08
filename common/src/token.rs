@@ -3,8 +3,9 @@
 //! Tokens are EdDSA (Ed25519) JWTs. Standard claims (sub, exp,
 //! optional iss/aud) plus the namespaced custom claim
 //! `https://jwt.bunker.rs/v1` carrying per-cache permissions.
-//! Permission resolution is first-match over the claim's patterns,
-//! in order.
+//! Permission resolution is exact-match first: a pattern identical
+//! to the cache name wins regardless of claim order; otherwise the
+//! first matching pattern, in claim order, applies.
 
 use std::collections::HashSet;
 
@@ -299,10 +300,15 @@ impl Token {
             .or_insert_with(CachePermission::default)
     }
 
-    /// Returns the permission for a cache: the first pattern, in
-    /// claim order, that matches the cache name.
+    /// Returns the permission for a cache: an exact-name pattern
+    /// match first (reference semantics, SCOPING 6c), otherwise the
+    /// first pattern, in claim order, that matches the cache name.
     pub fn get_permission_for_cache(&self, cache: &CacheName) -> CachePermission {
-        for (pattern, permission) in self.0.custom.bunker_ns.caches.iter() {
+        let caches = &self.0.custom.bunker_ns.caches;
+        if let Some(direct_match) = caches.get(&cache.to_pattern()) {
+            return direct_match.clone();
+        }
+        for (pattern, permission) in caches.iter() {
             if pattern.matches(cache) {
                 return permission.clone();
             }
@@ -336,5 +342,75 @@ pub fn parse_authorization_header(authorization: &str) -> Option<String> {
         Some(user_pass[colon + 1..].to_string())
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token_with(entries: &[(&str, CachePermission)]) -> Token {
+        let mut token = Token::new("test-subject".to_string(), 4_102_444_800);
+        for (pattern, permission) in entries {
+            let pattern = CacheNamePattern::new(*pattern).unwrap();
+            *token.get_or_insert_permission_mut(pattern) = permission.clone();
+        }
+        token
+    }
+
+    fn lesser() -> CachePermission {
+        CachePermission {
+            pull: true,
+            ..CachePermission::default()
+        }
+    }
+
+    fn greater() -> CachePermission {
+        CachePermission {
+            pull: true,
+            push: true,
+            delete: true,
+            ..CachePermission::default()
+        }
+    }
+
+    /// Lane F re-gate new-check (SCOPING 6c distinguishing case): a
+    /// wildcard matching the cache with lesser permissions ordered
+    /// FIRST and an exact-name pattern with greater permissions
+    /// SECOND must resolve to the exact pattern's permissions.
+    #[test]
+    fn permission_exact_match_priority_exact_beats_earlier_wildcard() {
+        let token = token_with(&[("my-*", lesser()), ("my-cache", greater())]);
+        let cache = CacheName::new("my-cache").unwrap();
+        let resolved = token.get_permission_for_cache(&cache);
+        assert_eq!(resolved, greater());
+        assert!(resolved.push && resolved.delete);
+    }
+
+    /// Fall-through: with no exact-name pattern present, first-match
+    /// iteration over the patterns is unchanged (the first matching
+    /// wildcard wins, not a later one).
+    #[test]
+    fn permission_exact_match_priority_fallthrough_first_match_without_exact() {
+        let token = token_with(&[("my-*", lesser()), ("*-cache", greater())]);
+        let cache = CacheName::new("my-cache").unwrap();
+        let resolved = token.get_permission_for_cache(&cache);
+        assert_eq!(resolved, lesser());
+        assert!(!resolved.push && !resolved.delete);
+    }
+
+    /// Exact-only: a token carrying only the exact-name pattern
+    /// resolves to that pattern's permissions, and an unrelated
+    /// cache still resolves to the default (no permissions).
+    #[test]
+    fn permission_exact_match_priority_exact_only() {
+        let token = token_with(&[("my-cache", greater())]);
+        let cache = CacheName::new("my-cache").unwrap();
+        assert_eq!(token.get_permission_for_cache(&cache), greater());
+        let other = CacheName::new("other-cache").unwrap();
+        assert_eq!(
+            token.get_permission_for_cache(&other),
+            CachePermission::default()
+        );
     }
 }
