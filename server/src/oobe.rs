@@ -1,83 +1,66 @@
-// /qompassai/bunker/server/src/oobe.rs
-// Qompass AI Bunker Server Out of the Box Experience (OOBE)
-// Copyright (C) 2025 Qompass AI, All rights reserved
-/////////////////////////////////////////////////////
+//! Out-of-box experience: on the first run with no configuration,
+//! generates a local SQLite + local-storage setup and a root token.
 
-//! Guided out-of-box experience.
-//!
-//! This performs automatic setup for people running `bunkerd`
-//! directly without specifying any configurations. The goal is
-//! to let them quickly have a taste of Bunker with a config
-//! template that provide guidance for them to achieve a more
-//! permanent setup.
-//!
-//! Paths:
-//! - Config: `~/.config/bunker/server.yaml`
-//! - SQLite: `~/.local/share/bunker/server.db`
-//! - NARs: `~/.local/share/bunker/storage`
+use std::io::Write;
+use std::path::Path;
 
 use anyhow::Result;
-use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
-use bunker_token::Ed25519KeyPair;
-use chrono::{Months, Utc};
-use tokio::fs::{self, OpenOptions};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use bunker_common::names::CacheNamePattern;
+use bunker_common::token::{SignatureType, Token};
+use jwt_simple::algorithms::Ed25519KeyPair;
+use jwt_simple::prelude::EdDSAKeyPairLike;
 
-use crate::access::{decode_token_ed25519_secret_base64, SignatureType, Token};
-use crate::config;
-use bunker::cache::CacheNamePattern;
+use crate::config::{get_xdg_config_path, get_xdg_data_path};
 
-const CONFIG_TEMPLATE: &str = include_str!("config-template.toml");
+const TEMPLATE: &str = include_str!("config-template.toml");
 
-pub async fn run_oobe() -> Result<()> {
-    let config_path = config::get_xdg_config_path()?;
-
+pub fn run_oobe() -> Result<()> {
+    let config_path = get_xdg_config_path()?;
     if config_path.exists() {
         return Ok(());
     }
-    let data_path = config::get_xdg_data_path()?;
-    let database_path = data_path.join("server.db");
-    let database_url = format!("sqlite://{}", database_path.to_str().unwrap());
-    OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&database_path)
-        .await?;
+    let data_path = get_xdg_data_path()?;
+
+    let db_path = data_path.join("server.db");
+    if !db_path.exists() {
+        std::fs::File::create(&db_path)?;
+    }
     let storage_path = data_path.join("storage");
-    fs::create_dir_all(&storage_path).await?;
-    let ed25519_secret_base64 = {
-        let key_pair = Ed25519KeyPair::generate();
-        let pem = key_pair.to_pem();
-        BASE64_STANDARD.encode(pem.as_bytes())
-    };
-    let config_content = CONFIG_TEMPLATE
+    std::fs::create_dir_all(&storage_path)?;
+
+    let keypair = Ed25519KeyPair::generate();
+    let jwt_secret = BASE64.encode(keypair.to_pem());
+
+    let database_url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let generated = TEMPLATE
         .replace("%database_url%", &database_url)
-        .replace("%storage_path%", storage_path.to_str().unwrap())
-        .replace("%token_ed25519_secret_base64%", &ed25519_secret_base64);
-    fs::write(&config_path, config_content.as_bytes()).await?;
-    // Generate a JWT token
-    let root_token = {
-        let in_two_years = Utc::now().checked_add_months(Months::new(24)).unwrap();
-        let mut token = Token::new("root".to_string(), &in_two_years);
-        let any_cache = CacheNamePattern::new("*".to_string()).unwrap();
-        let perm = token.get_or_insert_permission_mut(any_cache);
-        perm.pull = true;
-        perm.push = true;
-        perm.delete = true;
-        perm.create_cache = true;
-        perm.configure_cache = true;
-        perm.configure_cache_retention = true;
-        perm.destroy_cache = true;
-        let key = decode_token_ed25519_secret_base64(&ed25519_secret_base64).unwrap();
-        token.encode(&SignatureType::EdDSA(Box::new(key)), &None, &None)?
-    };
+        .replace("%storage_path%", &storage_path.display().to_string())
+        .replace("%token_ed25519_secret_base64%", &jwt_secret);
+
+    let mut file = std::fs::File::create(&config_path)?;
+    file.write_all(generated.as_bytes())?;
+
+    let exp = (chrono::Utc::now() + chrono::Months::new(24)).timestamp();
+    let mut token = Token::new("root".to_string(), exp as u64);
+    let permission = token.get_or_insert_permission_mut(CacheNamePattern::new("*")?);
+    permission.pull = true;
+    permission.push = true;
+    permission.delete = true;
+    permission.create_cache = true;
+    permission.configure_cache = true;
+    permission.configure_cache_retention = true;
+    permission.destroy_cache = true;
+    let signature_type = SignatureType::EdDSA(Box::new(keypair));
+    let root_token = token.encode(&signature_type, &None, &None)?;
+
     eprintln!();
     eprintln!("-----------------");
     eprintln!("Welcome to Bunker!");
     eprintln!();
     eprintln!("A simple setup using SQLite and local storage has been configured for you in:");
     eprintln!();
-    eprintln!("    {}", config_path.to_str().unwrap());
+    eprintln!("    {}", config_path.display());
     eprintln!();
     eprintln!("Run the following command to log into this server:");
     eprintln!();
@@ -91,4 +74,8 @@ pub async fn run_oobe() -> Result<()> {
     eprintln!("-----------------");
     eprintln!();
     Ok(())
+}
+
+pub fn config_path_exists(path: &Path) -> bool {
+    path.exists()
 }

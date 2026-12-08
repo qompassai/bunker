@@ -1,0 +1,1082 @@
+//! SQLite persistence. One locked connection; the schema is an
+//! internal detail (only behavior is observable).
+
+use std::collections::HashSet;
+use std::sync::Mutex;
+
+use anyhow::{anyhow, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+
+/// Current time in milliseconds since the epoch. All stored
+/// timestamps use this unit.
+pub fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+#[derive(Clone, Debug)]
+pub struct CacheRow {
+    pub id: i64,
+    pub name: String,
+    pub keypair: String,
+    pub is_public: bool,
+    pub store_dir: String,
+    pub priority: i32,
+    pub upstream_cache_key_names: Vec<String>,
+    pub created_at: i64,
+    pub deleted_at: Option<i64>,
+    pub retention_period: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NarRow {
+    pub id: i64,
+    pub state: String,
+    pub nar_hash: String,
+    pub nar_size: i64,
+    pub compression: String,
+    pub num_chunks: i64,
+    pub completeness_hint: bool,
+    pub holders_count: i64,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChunkRow {
+    pub id: i64,
+    pub state: String,
+    pub chunk_hash: String,
+    pub chunk_size: i64,
+    pub file_hash: Option<String>,
+    pub file_size: Option<i64>,
+    pub compression: String,
+    pub remote_file: String,
+    pub remote_file_id: String,
+    pub holders_count: i64,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChunkRefRow {
+    pub seq: i64,
+    pub chunk_id: Option<i64>,
+    pub chunk_hash: String,
+    pub compression: String,
+    pub chunk: Option<ChunkRow>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ObjectRow {
+    pub id: i64,
+    pub cache_id: i64,
+    pub nar_id: i64,
+    pub store_path_hash: String,
+    pub store_path: String,
+    pub references: Vec<String>,
+    pub system: Option<String>,
+    pub deriver: Option<String>,
+    pub sigs: Vec<String>,
+    pub ca: Option<String>,
+    pub created_at: i64,
+    pub last_accessed_at: Option<i64>,
+    pub created_by: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArtifactRow {
+    pub id: i64,
+    pub cache_id: i64,
+    pub name: String,
+    pub version: String,
+    pub filename: String,
+    pub size: i64,
+    pub sha256: Vec<u8>,
+    pub content_type: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArtifactUploadRow {
+    pub id: i64,
+    pub cache_id: i64,
+    pub name: String,
+    pub version: String,
+    pub filename: String,
+    pub expected_sha256: Option<Vec<u8>>,
+    pub expected_size: Option<i64>,
+    pub state: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS cache (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE,
+  keypair TEXT NOT NULL,
+  is_public INTEGER NOT NULL,
+  store_dir TEXT NOT NULL,
+  priority INTEGER NOT NULL,
+  upstream_cache_key_names TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  deleted_at INTEGER,
+  retention_period INTEGER
+);
+CREATE TABLE IF NOT EXISTS nar (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  state TEXT NOT NULL,
+  nar_hash TEXT NOT NULL UNIQUE,
+  nar_size INTEGER NOT NULL,
+  compression TEXT NOT NULL,
+  num_chunks INTEGER NOT NULL DEFAULT 0,
+  completeness_hint INTEGER NOT NULL DEFAULT 0,
+  holders_count INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chunk (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  state TEXT NOT NULL,
+  chunk_hash TEXT NOT NULL,
+  chunk_size INTEGER NOT NULL,
+  file_hash TEXT,
+  file_size INTEGER,
+  compression TEXT NOT NULL,
+  remote_file TEXT NOT NULL DEFAULT '',
+  remote_file_id TEXT NOT NULL DEFAULT '',
+  holders_count INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chunk_hash_idx ON chunk (chunk_hash, compression);
+CREATE TABLE IF NOT EXISTS chunkref (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  nar_id INTEGER NOT NULL,
+  seq INTEGER NOT NULL,
+  chunk_id INTEGER,
+  chunk_hash TEXT NOT NULL,
+  compression TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS chunkref_nar_idx ON chunkref (nar_id, seq);
+CREATE TABLE IF NOT EXISTS object (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  cache_id INTEGER NOT NULL,
+  nar_id INTEGER NOT NULL,
+  store_path_hash TEXT NOT NULL,
+  store_path TEXT NOT NULL,
+  refs TEXT NOT NULL,
+  system TEXT,
+  deriver TEXT,
+  sigs TEXT NOT NULL,
+  ca TEXT,
+  created_at INTEGER NOT NULL,
+  last_accessed_at INTEGER,
+  created_by TEXT,
+  UNIQUE (cache_id, store_path_hash)
+);
+CREATE TABLE IF NOT EXISTS artifact (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  cache_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  version TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  sha256 BLOB NOT NULL,
+  content_type TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE (cache_id, name, version, filename)
+);
+CREATE TABLE IF NOT EXISTS artifact_latest (
+  cache_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  latest_artifact_id INTEGER NOT NULL,
+  PRIMARY KEY (cache_id, name)
+);
+CREATE TABLE IF NOT EXISTS artifact_upload (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  cache_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  version TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  expected_sha256 BLOB,
+  expected_size INTEGER,
+  state TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+";
+
+pub struct Db {
+    conn: Mutex<Connection>,
+}
+
+fn cache_from_row(r: &rusqlite::Row) -> rusqlite::Result<CacheRow> {
+    let upstream: String = r.get(7)?;
+    Ok(CacheRow {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        keypair: r.get(2)?,
+        is_public: r.get::<_, i64>(3)? != 0,
+        store_dir: r.get(4)?,
+        priority: r.get(5)?,
+        upstream_cache_key_names: serde_json::from_str(&upstream).unwrap_or_default(),
+        created_at: r.get(6)?,
+        deleted_at: r.get(8)?,
+        retention_period: r.get(9)?,
+    })
+}
+
+const CACHE_COLS: &str =
+    "id, name, keypair, is_public, store_dir, priority, created_at, upstream_cache_key_names, deleted_at, retention_period";
+
+fn nar_from_row(r: &rusqlite::Row) -> rusqlite::Result<NarRow> {
+    Ok(NarRow {
+        id: r.get(0)?,
+        state: r.get(1)?,
+        nar_hash: r.get(2)?,
+        nar_size: r.get(3)?,
+        compression: r.get(4)?,
+        num_chunks: r.get(5)?,
+        completeness_hint: r.get::<_, i64>(6)? != 0,
+        holders_count: r.get(7)?,
+        created_at: r.get(8)?,
+    })
+}
+
+const NAR_COLS: &str =
+    "id, state, nar_hash, nar_size, compression, num_chunks, completeness_hint, holders_count, created_at";
+
+fn chunk_from_row(r: &rusqlite::Row) -> rusqlite::Result<ChunkRow> {
+    Ok(ChunkRow {
+        id: r.get(0)?,
+        state: r.get(1)?,
+        chunk_hash: r.get(2)?,
+        chunk_size: r.get(3)?,
+        file_hash: r.get(4)?,
+        file_size: r.get(5)?,
+        compression: r.get(6)?,
+        remote_file: r.get(7)?,
+        remote_file_id: r.get(8)?,
+        holders_count: r.get(9)?,
+        created_at: r.get(10)?,
+    })
+}
+
+const CHUNK_COLS: &str =
+    "id, state, chunk_hash, chunk_size, file_hash, file_size, compression, remote_file, remote_file_id, holders_count, created_at";
+
+fn artifact_from_row(r: &rusqlite::Row) -> rusqlite::Result<ArtifactRow> {
+    Ok(ArtifactRow {
+        id: r.get(0)?,
+        cache_id: r.get(1)?,
+        name: r.get(2)?,
+        version: r.get(3)?,
+        filename: r.get(4)?,
+        size: r.get(5)?,
+        sha256: r.get(6)?,
+        content_type: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+    })
+}
+
+const ARTIFACT_COLS: &str =
+    "id, cache_id, name, version, filename, size, sha256, content_type, created_at, updated_at";
+
+impl Db {
+    pub fn open(url: &str) -> Result<Self> {
+        if url.starts_with("postgres") {
+            return Err(anyhow!(
+                "PostgreSQL database URLs are not supported by this build; use sqlite://"
+            ));
+        }
+        let path = url
+            .strip_prefix("sqlite://")
+            .or_else(|| url.strip_prefix("sqlite:"))
+            .unwrap_or(url);
+        let path = path.split('?').next().unwrap_or(path);
+        let conn = if path.is_empty() || path == ":memory:" {
+            Connection::open_in_memory()?
+        } else {
+            Connection::open(path)?
+        };
+        for pragma in [
+            "PRAGMA journal_mode = WAL",
+            "PRAGMA synchronous = NORMAL",
+            "PRAGMA temp_store = MEMORY",
+            "PRAGMA mmap_size = 30000000000",
+        ] {
+            let _: rusqlite::Result<String> = conn
+                .query_row(pragma, [], |r| r.get(0))
+                .or_else(|_| conn.execute_batch(pragma).map(|_| String::new()));
+        }
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn migrate(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(SCHEMA)?;
+        Ok(())
+    }
+
+    pub fn heartbeat(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT 'heartbeat'", [], |_| Ok(()))?;
+        Ok(())
+    }
+
+    // ---- caches ------------------------------------------------------
+
+    pub fn find_cache(&self, name: &str) -> Result<Option<CacheRow>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                &format!("SELECT {CACHE_COLS} FROM cache WHERE name = ?1 AND deleted_at IS NULL"),
+                params![name],
+                cache_from_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn insert_cache(
+        &self,
+        name: &str,
+        keypair: &str,
+        is_public: bool,
+        store_dir: &str,
+        priority: i32,
+        upstream: &[String],
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "INSERT INTO cache (name, keypair, is_public, store_dir, priority, upstream_cache_key_names, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(name) DO NOTHING",
+            params![
+                name,
+                keypair,
+                is_public as i64,
+                store_dir,
+                priority,
+                serde_json::to_string(upstream)?,
+                now_secs()
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn update_cache_config(
+        &self,
+        id: i64,
+        keypair: Option<&str>,
+        is_public: Option<bool>,
+        store_dir: Option<&str>,
+        priority: Option<i32>,
+        upstream: Option<&[String]>,
+        retention: Option<Option<i64>>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(v) = keypair {
+            conn.execute(
+                "UPDATE cache SET keypair = ?1 WHERE id = ?2",
+                params![v, id],
+            )?;
+        }
+        if let Some(v) = is_public {
+            conn.execute(
+                "UPDATE cache SET is_public = ?1 WHERE id = ?2",
+                params![v as i64, id],
+            )?;
+        }
+        if let Some(v) = store_dir {
+            conn.execute(
+                "UPDATE cache SET store_dir = ?1 WHERE id = ?2",
+                params![v, id],
+            )?;
+        }
+        if let Some(v) = priority {
+            conn.execute(
+                "UPDATE cache SET priority = ?1 WHERE id = ?2",
+                params![v, id],
+            )?;
+        }
+        if let Some(v) = upstream {
+            conn.execute(
+                "UPDATE cache SET upstream_cache_key_names = ?1 WHERE id = ?2",
+                params![serde_json::to_string(v)?, id],
+            )?;
+        }
+        if let Some(v) = retention {
+            conn.execute(
+                "UPDATE cache SET retention_period = ?1 WHERE id = ?2",
+                params![v, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn soft_delete_cache(&self, name: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE cache SET deleted_at = ?1 WHERE name = ?2 AND deleted_at IS NULL",
+            params![now_secs(), name],
+        )?;
+        Ok(n)
+    }
+
+    /// Deletes the cache row and everything owned by it; returns the
+    /// number of cache rows deleted. Storage objects of artifacts
+    /// are reaped by the caller beforehand.
+    pub fn hard_delete_cache(&self, name: &str) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let cache_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM cache WHERE name = ?1 AND deleted_at IS NULL",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(cache_id) = cache_id else {
+            return Ok(0);
+        };
+        // Objects of this cache release their NARs.
+        tx.execute(
+            "UPDATE nar SET holders_count = holders_count - 1 WHERE id IN (SELECT nar_id FROM object WHERE cache_id = ?1)",
+            params![cache_id],
+        )?;
+        tx.execute("DELETE FROM object WHERE cache_id = ?1", params![cache_id])?;
+        tx.execute(
+            "DELETE FROM artifact WHERE cache_id = ?1",
+            params![cache_id],
+        )?;
+        tx.execute(
+            "DELETE FROM artifact_latest WHERE cache_id = ?1",
+            params![cache_id],
+        )?;
+        tx.execute(
+            "DELETE FROM artifact_upload WHERE cache_id = ?1",
+            params![cache_id],
+        )?;
+        let n = tx.execute(
+            "DELETE FROM cache WHERE id = ?1 AND deleted_at IS NULL",
+            params![cache_id],
+        )?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    pub fn all_caches(&self) -> Result<Vec<CacheRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {CACHE_COLS} FROM cache WHERE deleted_at IS NULL"
+        ))?;
+        let rows = stmt
+            .query_map([], cache_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    // ---- nars & chunks -------------------------------------------------
+
+    pub fn find_and_lock_nar(&self, nar_hash: &str) -> Result<Option<NarRow>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let row = tx
+            .query_row(
+                &format!("SELECT {NAR_COLS} FROM nar WHERE nar_hash = ?1 AND state = 'V'"),
+                params![nar_hash],
+                nar_from_row,
+            )
+            .optional()?;
+        if let Some(mut row) = row {
+            tx.execute(
+                "UPDATE nar SET holders_count = holders_count + 1 WHERE id = ?1",
+                params![row.id],
+            )?;
+            row.holders_count += 1;
+            tx.commit()?;
+            Ok(Some(row))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn unlock_nar(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE nar SET holders_count = holders_count - 1 WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    pub fn create_nar(
+        &self,
+        nar_hash: &str,
+        nar_size: i64,
+        compression: &str,
+        state: &str,
+    ) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO nar (state, nar_hash, nar_size, compression, num_chunks, completeness_hint, holders_count, created_at)
+             VALUES (?1, ?2, ?3, ?4, 0, 0, 1, ?5)",
+            params![state, nar_hash, nar_size, compression, now_secs()],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn set_nar_valid(&self, id: i64, num_chunks: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE nar SET state = 'V', num_chunks = ?1, completeness_hint = 1 WHERE id = ?2",
+            params![num_chunks, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_nar_completeness_hint(&self, id: i64, hint: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE nar SET completeness_hint = ?1 WHERE id = ?2",
+            params![hint as i64, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_chunkref(
+        &self,
+        nar_id: i64,
+        seq: i64,
+        chunk_id: Option<i64>,
+        chunk_hash: &str,
+        compression: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO chunkref (nar_id, seq, chunk_id, chunk_hash, compression) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![nar_id, seq, chunk_id, chunk_hash, compression],
+        )?;
+        Ok(())
+    }
+
+    pub fn chunkrefs_missing_chunk(&self, nar_id: i64) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM chunkref WHERE nar_id = ?1 AND chunk_id IS NULL",
+            params![nar_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn find_and_lock_chunk(
+        &self,
+        chunk_hash: &str,
+        compression: &str,
+    ) -> Result<Option<ChunkRow>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let row = tx
+            .query_row(
+                &format!("SELECT {CHUNK_COLS} FROM chunk WHERE chunk_hash = ?1 AND compression = ?2 AND state = 'V'"),
+                params![chunk_hash, compression],
+                chunk_from_row,
+            )
+            .optional()?;
+        if let Some(mut row) = row {
+            tx.execute(
+                "UPDATE chunk SET holders_count = holders_count + 1 WHERE id = ?1",
+                params![row.id],
+            )?;
+            row.holders_count += 1;
+            tx.commit()?;
+            Ok(Some(row))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn create_chunk_pending(
+        &self,
+        chunk_hash: &str,
+        chunk_size: i64,
+        compression: &str,
+        remote_file: &str,
+        remote_file_id: &str,
+    ) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO chunk (state, chunk_hash, chunk_size, compression, remote_file, remote_file_id, holders_count, created_at)
+             VALUES ('P', ?1, ?2, ?3, ?4, ?5, 1, ?6)",
+            params![chunk_hash, chunk_size, compression, remote_file, remote_file_id, now_secs()],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn set_chunk_valid(&self, id: i64, file_hash: &str, file_size: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE chunk SET state = 'V', file_hash = ?1, file_size = ?2 WHERE id = ?3",
+            params![file_hash, file_size, id],
+        )?;
+        // Repair chunk references that were waiting for this chunk.
+        let (hash, compression): (String, String) = conn.query_row(
+            "SELECT chunk_hash, compression FROM chunk WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        conn.execute(
+            "UPDATE chunkref SET chunk_id = ?1 WHERE chunk_id IS NULL AND chunk_hash = ?2 AND compression = ?3",
+            params![id, hash, compression],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_chunk_row(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM chunk WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // ---- objects -------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_object(
+        &self,
+        cache_id: i64,
+        nar_id: i64,
+        store_path_hash: &str,
+        store_path: &str,
+        references: &[String],
+        system: Option<&str>,
+        deriver: Option<&str>,
+        sigs: &[String],
+        ca: Option<&str>,
+        created_by: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO object (cache_id, nar_id, store_path_hash, store_path, refs, system, deriver, sigs, ca, created_at, created_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(cache_id, store_path_hash) DO UPDATE SET
+               nar_id = excluded.nar_id, store_path = excluded.store_path, refs = excluded.refs,
+               system = excluded.system, deriver = excluded.deriver, sigs = excluded.sigs,
+               ca = excluded.ca, created_by = excluded.created_by",
+            params![
+                cache_id,
+                nar_id,
+                store_path_hash,
+                store_path,
+                serde_json::to_string(references)?,
+                system,
+                deriver,
+                serde_json::to_string(sigs)?,
+                ca,
+                now_secs(),
+                created_by
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_object(
+        &self,
+        cache_name: &str,
+        store_path_hash: &str,
+        include_chunks: bool,
+    ) -> Result<Option<(CacheRow, NarRow, ObjectRow, Vec<ChunkRefRow>)>> {
+        let conn = self.conn.lock().unwrap();
+        let found = conn
+            .query_row(
+                "SELECT o.id, o.cache_id, o.nar_id, o.store_path_hash, o.store_path, o.refs, o.system, o.deriver, o.sigs, o.ca, o.created_at, o.last_accessed_at, o.created_by
+                 FROM object o JOIN cache c ON c.id = o.cache_id JOIN nar n ON n.id = o.nar_id
+                 WHERE c.name = ?1 AND c.deleted_at IS NULL AND n.state = 'V' AND o.store_path_hash = ?2",
+                params![cache_name, store_path_hash],
+                |r| {
+                    let refs: String = r.get(5)?;
+                    let sigs: String = r.get(8)?;
+                    Ok(ObjectRow {
+                        id: r.get(0)?,
+                        cache_id: r.get(1)?,
+                        nar_id: r.get(2)?,
+                        store_path_hash: r.get(3)?,
+                        store_path: r.get(4)?,
+                        references: serde_json::from_str(&refs).unwrap_or_default(),
+                        system: r.get(6)?,
+                        deriver: r.get(7)?,
+                        sigs: serde_json::from_str(&sigs).unwrap_or_default(),
+                        ca: r.get(9)?,
+                        created_at: r.get(10)?,
+                        last_accessed_at: r.get(11)?,
+                        created_by: r.get(12)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(object) = found else { return Ok(None) };
+        let cache = conn.query_row(
+            &format!("SELECT {CACHE_COLS} FROM cache WHERE id = ?1"),
+            params![object.cache_id],
+            cache_from_row,
+        )?;
+        let nar = conn.query_row(
+            &format!("SELECT {NAR_COLS} FROM nar WHERE id = ?1"),
+            params![object.nar_id],
+            nar_from_row,
+        )?;
+        let mut refs = Vec::new();
+        if include_chunks {
+            let mut stmt = conn.prepare(
+                "SELECT cr.seq, cr.chunk_id, cr.chunk_hash, cr.compression FROM chunkref cr WHERE cr.nar_id = ?1 ORDER BY cr.seq",
+            )?;
+            let seqs = stmt
+                .query_map(params![object.nar_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            for (seq, chunk_id, chunk_hash, compression) in seqs {
+                let chunk = match chunk_id {
+                    Some(cid) => conn
+                        .query_row(
+                            &format!("SELECT {CHUNK_COLS} FROM chunk WHERE id = ?1"),
+                            params![cid],
+                            chunk_from_row,
+                        )
+                        .optional()?,
+                    None => None,
+                };
+                refs.push(ChunkRefRow {
+                    seq,
+                    chunk_id,
+                    chunk_hash,
+                    compression,
+                    chunk,
+                });
+            }
+        }
+        Ok(Some((cache, nar, object, refs)))
+    }
+
+    pub fn bump_object_last_accessed(&self, object_id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE object SET last_accessed_at = ?1 WHERE id = ?2",
+            params![now_secs(), object_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn complete_object_hashes(
+        &self,
+        cache_name: &str,
+        hashes: &[String],
+    ) -> Result<HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut found = HashSet::new();
+        let mut stmt = conn.prepare(
+            "SELECT o.store_path_hash FROM object o JOIN cache c ON c.id = o.cache_id JOIN nar n ON n.id = o.nar_id
+             WHERE c.name = ?1 AND n.completeness_hint = 1 AND o.store_path_hash = ?2",
+        )?;
+        for hash in hashes {
+            if stmt
+                .query_row(params![cache_name, hash], |_| Ok(()))
+                .optional()?
+                .is_some()
+            {
+                found.insert(hash.clone());
+            }
+        }
+        Ok(found)
+    }
+
+    // ---- artifacts ------------------------------------------------------
+
+    pub fn insert_artifact_upload(
+        &self,
+        cache_id: i64,
+        name: &str,
+        version: &str,
+        filename: &str,
+        expected_sha256: Option<&[u8]>,
+        expected_size: Option<i64>,
+    ) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_secs();
+        conn.execute(
+            "INSERT INTO artifact_upload (cache_id, name, version, filename, expected_sha256, expected_size, state, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'receiving', ?7, ?8)",
+            params![cache_id, name, version, filename, expected_sha256, expected_size, now, now + 86_400_000],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn set_artifact_upload_state(&self, id: i64, state: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE artifact_upload SET state = ?1 WHERE id = ?2",
+            params![state, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn find_artifact(
+        &self,
+        cache_id: i64,
+        name: &str,
+        version: &str,
+        filename: &str,
+    ) -> Result<Option<ArtifactRow>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                &format!("SELECT {ARTIFACT_COLS} FROM artifact WHERE cache_id = ?1 AND name = ?2 AND version = ?3 AND filename = ?4"),
+                params![cache_id, name, version, filename],
+                artifact_from_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn find_artifact_by_digest(
+        &self,
+        cache_id: i64,
+        sha256: &[u8],
+    ) -> Result<Option<ArtifactRow>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                &format!("SELECT {ARTIFACT_COLS} FROM artifact WHERE cache_id = ?1 AND sha256 = ?2 LIMIT 1"),
+                params![cache_id, sha256],
+                artifact_from_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn insert_artifact_and_latest(
+        &self,
+        cache_id: i64,
+        name: &str,
+        version: &str,
+        filename: &str,
+        size: i64,
+        sha256: &[u8],
+        content_type: &str,
+    ) -> Result<i64> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let now = now_secs();
+        tx.execute(
+            "INSERT INTO artifact (cache_id, name, version, filename, size, sha256, content_type, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+            params![cache_id, name, version, filename, size, sha256, content_type, now],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO artifact_latest (cache_id, name, latest_artifact_id) VALUES (?1, ?2, ?3)
+             ON CONFLICT(cache_id, name) DO UPDATE SET latest_artifact_id = excluded.latest_artifact_id",
+            params![cache_id, name, id],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn get_latest_artifact(&self, cache_id: i64, name: &str) -> Result<Option<ArtifactRow>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT a.id, a.cache_id, a.name, a.version, a.filename, a.size, a.sha256, a.content_type, a.created_at, a.updated_at
+                 FROM artifact a JOIN artifact_latest l ON l.latest_artifact_id = a.id WHERE l.cache_id = ?1 AND l.name = ?2",
+                params![cache_id, name],
+                artifact_from_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn latest_pointer(&self, cache_id: i64, name: &str) -> Result<Option<i64>> {
+        let conn = self.conn.lock().unwrap();
+        let id = conn
+            .query_row(
+                "SELECT latest_artifact_id FROM artifact_latest WHERE cache_id = ?1 AND name = ?2",
+                params![cache_id, name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(id)
+    }
+
+    /// Deletes an artifact row and settles the latest pointer in one
+    /// transaction. Returns the number of remaining artifacts in the
+    /// cache with the same digest (excluding the deleted row).
+    pub fn delete_artifact_settle_latest(&self, artifact: &ArtifactRow) -> Result<i64> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        if let Some(pointer) = tx
+            .query_row(
+                "SELECT latest_artifact_id FROM artifact_latest WHERE cache_id = ?1 AND name = ?2",
+                params![artifact.cache_id, artifact.name],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            if pointer == artifact.id {
+                let replacement: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM artifact WHERE cache_id = ?1 AND name = ?2 AND id != ?3 ORDER BY id DESC LIMIT 1",
+                        params![artifact.cache_id, artifact.name, artifact.id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match replacement {
+                    Some(id) => {
+                        tx.execute(
+                            "UPDATE artifact_latest SET latest_artifact_id = ?1 WHERE cache_id = ?2 AND name = ?3",
+                            params![id, artifact.cache_id, artifact.name],
+                        )?;
+                    }
+                    None => {
+                        tx.execute(
+                            "DELETE FROM artifact_latest WHERE cache_id = ?1 AND name = ?2",
+                            params![artifact.cache_id, artifact.name],
+                        )?;
+                    }
+                }
+            }
+        }
+        let remaining: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM artifact WHERE cache_id = ?1 AND sha256 = ?2 AND id != ?3",
+            params![artifact.cache_id, artifact.sha256, artifact.id],
+            |r| r.get(0),
+        )?;
+        tx.execute("DELETE FROM artifact WHERE id = ?1", params![artifact.id])?;
+        tx.commit()?;
+        Ok(remaining)
+    }
+
+    pub fn cache_digests(&self, cache_id: i64) -> Result<Vec<Vec<u8>>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT DISTINCT sha256 FROM artifact WHERE cache_id = ?1")?;
+        let rows = stmt
+            .query_map(params![cache_id], |r| r.get::<_, Vec<u8>>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn cache_upload_ids(&self, cache_id: i64) -> Result<Vec<i64>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id FROM artifact_upload WHERE cache_id = ?1")?;
+        let rows = stmt
+            .query_map(params![cache_id], |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    // ---- GC --------------------------------------------------------------
+
+    /// Deletes expired objects of a cache; returns how many were
+    /// deleted. Their NARs lose a holder.
+    pub fn delete_expired_objects(&self, cache_id: i64, cutoff: i64) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut stmt = tx.prepare(
+            "SELECT id, nar_id FROM object WHERE cache_id = ?1 AND created_at < ?2 AND (last_accessed_at IS NULL OR last_accessed_at < ?2)",
+        )?;
+        let victims = stmt
+            .query_map(params![cache_id, cutoff], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (object_id, nar_id) in &victims {
+            tx.execute("DELETE FROM object WHERE id = ?1", params![object_id])?;
+            tx.execute(
+                "UPDATE nar SET holders_count = holders_count - 1 WHERE id = ?1",
+                params![nar_id],
+            )?;
+        }
+        let n = victims.len();
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Deletes valid NARs with no holders and no referencing object;
+    /// their chunk references release their chunks.
+    pub fn reap_orphan_nars(&self) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut stmt = tx.prepare(
+            "SELECT id FROM nar WHERE state = 'V' AND holders_count <= 0 AND id NOT IN (SELECT nar_id FROM object)",
+        )?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for id in &ids {
+            tx.execute(
+                "UPDATE chunk SET holders_count = holders_count - 1 WHERE id IN (SELECT chunk_id FROM chunkref WHERE nar_id = ?1 AND chunk_id IS NOT NULL)",
+                params![id],
+            )?;
+            tx.execute("DELETE FROM chunkref WHERE nar_id = ?1", params![id])?;
+            tx.execute("DELETE FROM nar WHERE id = ?1", params![id])?;
+        }
+        let n = ids.len();
+        tx.commit()?;
+        Ok(n)
+    }
+
+    pub fn reap_orphan_chunks(&self, limit: i64) -> Result<Vec<ChunkRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {CHUNK_COLS} FROM chunk WHERE state = 'V' AND holders_count <= 0
+             AND id NOT IN (SELECT chunk_id FROM chunkref WHERE chunk_id IS NOT NULL) LIMIT ?1"
+        ))?;
+        let rows = stmt
+            .query_map(params![limit], chunk_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn expired_artifact_uploads(&self, limit: i64) -> Result<Vec<ArtifactUploadRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, cache_id, name, version, filename, expected_sha256, expected_size, state, created_at, expires_at
+             FROM artifact_upload WHERE expires_at < ?1 LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![now_secs(), limit], |r| {
+                Ok(ArtifactUploadRow {
+                    id: r.get(0)?,
+                    cache_id: r.get(1)?,
+                    name: r.get(2)?,
+                    version: r.get(3)?,
+                    filename: r.get(4)?,
+                    expected_sha256: r.get(5)?,
+                    expected_size: r.get(6)?,
+                    state: r.get(7)?,
+                    created_at: r.get(8)?,
+                    expires_at: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_artifact_upload(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM artifact_upload WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+}

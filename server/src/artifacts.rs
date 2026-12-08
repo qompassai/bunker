@@ -1,0 +1,558 @@
+//! Artifact endpoints: upload (v1), download (binary-cache style
+//! path), and delete (v1). Artifacts are immutable, deduplicated
+//! per cache by SHA-256 digest, and addressed by
+//! (name, version, filename) with a mutable `latest` pointer per
+//! (cache, name).
+
+use std::sync::Arc;
+
+use anyhow::anyhow;
+use axum::extract::{Path, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::{Extension, Json};
+use bytes::Bytes;
+use sha2::{Digest, Sha256};
+
+use bunker_common::api::*;
+use bunker_common::names::CacheName;
+
+use crate::app::{auth_cache, require, AppState, ReqState, Result, ServerError};
+use crate::db::ArtifactRow;
+use crate::storage::Download;
+
+const LATEST: &str = "latest";
+
+fn validate_token(kind: &str, value: &str, max_len: usize) -> Result<()> {
+    let valid = !value.is_empty()
+        && value.chars().count() <= max_len
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'));
+    if !valid {
+        return Err(ServerError::request_error(anyhow!(
+            "Invalid artifact {kind}: {value:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_filename(filename: &str) -> Result<()> {
+    validate_token("filename", filename, 128)?;
+    if filename.contains("..") || filename == "." {
+        return Err(ServerError::request_error(anyhow!(
+            "Invalid artifact filename: {filename:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_address(name: &str, version: &str, filename: &str, allow_latest: bool) -> Result<()> {
+    validate_token("name", name, 50)?;
+    validate_token("version", version, 64)?;
+    if !allow_latest && version == LATEST {
+        return Err(ServerError::request_error(anyhow!(
+            "Artifact version \"latest\" is reserved"
+        )));
+    }
+    validate_filename(filename)
+}
+
+fn content_type_for(filename: &str) -> &'static str {
+    if filename.ends_with(".tar.gz") || filename.ends_with(".tgz") {
+        "application/gzip"
+    } else if filename.ends_with(".tar.zst") {
+        "application/zstd"
+    } else if filename.ends_with(".tar.xz") {
+        "application/x-xz"
+    } else if filename.ends_with(".tar") {
+        "application/x-tar"
+    } else if filename.ends_with(".zip") {
+        "application/zip"
+    } else if filename.ends_with(".json") {
+        "application/json"
+    } else if filename.ends_with(".txt") {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn http_date(unix_secs: i64) -> String {
+    chrono::DateTime::from_timestamp(unix_secs, 0)
+        .map(|t| t.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
+        .unwrap_or_default()
+}
+
+// ---- Upload --------------------------------------------------------------
+
+pub async fn upload_artifact(
+    State(state): State<Arc<AppState>>,
+    Extension(req): Extension<Arc<ReqState>>,
+    request: Request,
+) -> Result<Response> {
+    let (parts, body) = request.into_parts();
+    let headers = &parts.headers;
+
+    let info: ArtifactUploadRequest = {
+        let header = headers.get(BUNKER_ARTIFACT_INFO).ok_or_else(|| {
+            ServerError::request_error(anyhow!("`X-Bunker-Artifact-Info` must be set"))
+        })?;
+        let text = header.to_str().map_err(|_| {
+            ServerError::request_error(anyhow!("`X-Bunker-Artifact-Info` has invalid encoding"))
+        })?;
+        serde_json::from_str(text).map_err(|e| {
+            ServerError::request_error(anyhow!("Failed to parse artifact info: {e}"))
+        })?
+    };
+    validate_address(&info.name, &info.version, &info.filename, false)?;
+
+    let declared_sha: Option<String> = headers
+        .get(BUNKER_ARTIFACT_SHA256)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    if let Some(sha) = &declared_sha {
+        if hex::decode(sha).map(|b| b.len()) != Ok(32) {
+            return Err(ServerError::request_error(anyhow!(
+                "Invalid SHA-256 digest in `X-Bunker-Artifact-Sha256`"
+            )));
+        }
+    }
+    let declared_size: Option<u64> = match headers.get(BUNKER_ARTIFACT_SIZE) {
+        Some(value) => Some(
+            value
+                .to_str()
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| {
+                    ServerError::request_error(anyhow!(
+                        "`X-Bunker-Artifact-Size` must be a valid unsigned integer"
+                    ))
+                })?,
+        ),
+        None => None,
+    };
+    let max_size = state.config.artifacts.max_size;
+    if let Some(size) = declared_size {
+        if size > max_size {
+            return Err(ServerError::request_error(anyhow!(
+                "Declared artifact size {size} exceeds the maximum artifact size of {max_size} bytes"
+            )));
+        }
+    }
+
+    let (cache, perm) = auth_cache(&state, &req, &info.cache)?;
+    require(&perm, perm.push)?;
+
+    let expected_sha_bytes = declared_sha
+        .as_ref()
+        .map(|s| hex::decode(s).unwrap_or_default());
+    let upload_id = state.db.insert_artifact_upload(
+        cache.id,
+        &info.name,
+        &info.version,
+        &info.filename,
+        expected_sha_bytes.as_deref(),
+        declared_size.map(|s| s as i64),
+    )?;
+    let temp_remote = state.storage.artifact_upload_file(upload_id);
+
+    let fail = |state: &AppState, msg: String| -> ServerError {
+        let _ = state.db.set_artifact_upload_state(upload_id, "failed");
+        ServerError::request_error(anyhow!(msg))
+    };
+
+    // Read the body with the size cap enforced while accumulating.
+    let mut stream = body.into_data_stream();
+    let mut data = Vec::new();
+    let mut too_big = false;
+    use futures::StreamExt;
+    while let Some(frame) = stream.next().await {
+        let frame = frame.map_err(|e| ServerError::internal(anyhow!("Body read error: {e}")))?;
+        data.extend_from_slice(&frame);
+        if data.len() as u64 > max_size {
+            too_big = true;
+            break;
+        }
+    }
+    if too_big {
+        let _ = state.storage.delete_if_present(&temp_remote).await;
+        return Err(fail(
+            &state,
+            format!("Artifact body exceeds the maximum artifact size of {max_size} bytes"),
+        ));
+    }
+    let body = Bytes::from(data);
+    state
+        .storage
+        .upload(&temp_remote, body.clone())
+        .await
+        .map_err(ServerError::internal)?;
+
+    let computed_sha = Sha256::digest(&body);
+    let computed_hex = hex::encode(computed_sha);
+    let size = body.len() as u64;
+
+    if let Some(declared) = &declared_sha {
+        if !declared.eq_ignore_ascii_case(&computed_hex) {
+            let _ = state.storage.delete_if_present(&temp_remote).await;
+            return Err(fail(
+                &state,
+                format!(
+                    "SHA-256 mismatch: client declared {declared}, server computed {computed_hex}"
+                ),
+            ));
+        }
+    }
+    if let Some(declared) = declared_size {
+        if declared != size {
+            let _ = state.storage.delete_if_present(&temp_remote).await;
+            return Err(fail(
+                &state,
+                format!(
+                    "Size mismatch: client declared {declared} bytes, server received {size} bytes"
+                ),
+            ));
+        }
+    }
+
+    let final_remote = state.storage.artifact_file(cache.id, &computed_hex);
+    let final_exists = state
+        .storage
+        .download_range(&final_remote, 0, 1)
+        .await
+        .is_ok();
+
+    if let Some(existing) =
+        state
+            .db
+            .find_artifact(cache.id, &info.name, &info.version, &info.filename)?
+    {
+        if existing.sha256.as_slice() != computed_sha.as_slice() {
+            let _ = state.storage.delete_if_present(&temp_remote).await;
+            return Err(fail(
+                &state,
+                format!(
+                    "An artifact named {} {} ({}) already exists with different contents",
+                    info.name, info.version, info.filename
+                ),
+            ));
+        }
+        // Idempotent re-upload: heal the final object if needed.
+        if !final_exists {
+            state
+                .storage
+                .upload(&final_remote, body)
+                .await
+                .map_err(ServerError::internal)?;
+        }
+        let _ = state.storage.delete_if_present(&temp_remote).await;
+        state.db.set_artifact_upload_state(upload_id, "completed")?;
+        return Ok(Json(ArtifactUploadResponse {
+            cache: info.cache.clone(),
+            name: existing.name.clone(),
+            version: existing.version.clone(),
+            filename: existing.filename.clone(),
+            sha256: hex::encode(&existing.sha256),
+            size: existing.size as u64,
+        })
+        .into_response());
+    }
+
+    // Deduplication: another artifact in this cache already carries
+    // this digest and its object is present.
+    let dedup = state
+        .db
+        .find_artifact_by_digest(cache.id, &computed_sha)?
+        .is_some()
+        && final_exists;
+
+    state.db.insert_artifact_and_latest(
+        cache.id,
+        &info.name,
+        &info.version,
+        &info.filename,
+        size as i64,
+        &computed_sha,
+        content_type_for(&info.filename),
+    )?;
+    if dedup {
+        let _ = state.storage.delete_if_present(&temp_remote).await;
+    } else {
+        state
+            .storage
+            .upload(&final_remote, body)
+            .await
+            .map_err(ServerError::internal)?;
+        let _ = state.storage.delete_if_present(&temp_remote).await;
+    }
+    state.db.set_artifact_upload_state(upload_id, "completed")?;
+    Ok(Json(ArtifactUploadResponse {
+        cache: info.cache.clone(),
+        name: info.name.clone(),
+        version: info.version.clone(),
+        filename: info.filename.clone(),
+        sha256: computed_hex,
+        size,
+    })
+    .into_response())
+}
+
+// ---- Download ---------------------------------------------------------------
+
+struct ServeFacts {
+    etag: String,
+    last_modified: String,
+    cache_control: &'static str,
+    resolved_version: Option<String>,
+}
+
+fn validator_headers(facts: &ServeFacts) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ETAG, HeaderValue::from_str(&facts.etag).unwrap());
+    headers.insert(
+        header::LAST_MODIFIED,
+        HeaderValue::from_str(&facts.last_modified).unwrap(),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(facts.cache_control),
+    );
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some(version) = &facts.resolved_version {
+        headers.insert(
+            BUNKER_ARTIFACT_VERSION,
+            HeaderValue::from_str(version).unwrap(),
+        );
+    }
+    headers
+}
+
+enum RangeOutcome {
+    Full,
+    Single(u64, u64),
+    Unsatisfiable,
+}
+
+fn parse_range(value: &str, size: u64) -> RangeOutcome {
+    let Some(spec) = value.strip_prefix("bytes=") else {
+        return RangeOutcome::Full;
+    };
+    if spec.contains(',') {
+        return RangeOutcome::Full;
+    }
+    let Some((start_s, end_s)) = spec.split_once('-') else {
+        return RangeOutcome::Full;
+    };
+    if start_s.is_empty() {
+        // Suffix range.
+        let Ok(n) = end_s.parse::<u64>() else {
+            return RangeOutcome::Full;
+        };
+        if n == 0 || size == 0 {
+            return RangeOutcome::Unsatisfiable;
+        }
+        if n >= size {
+            return RangeOutcome::Single(0, size - 1);
+        }
+        return RangeOutcome::Single(size - n, size - 1);
+    }
+    let Ok(start) = start_s.parse::<u64>() else {
+        return RangeOutcome::Full;
+    };
+    if start >= size {
+        return RangeOutcome::Unsatisfiable;
+    }
+    if end_s.is_empty() {
+        return RangeOutcome::Single(start, size - 1);
+    }
+    let Ok(end) = end_s.parse::<u64>() else {
+        return RangeOutcome::Full;
+    };
+    let end = end.min(size - 1);
+    if end < start {
+        return RangeOutcome::Unsatisfiable;
+    }
+    RangeOutcome::Single(start, end)
+}
+
+pub async fn download_artifact(
+    State(state): State<Arc<AppState>>,
+    Extension(req): Extension<Arc<ReqState>>,
+    Path((cache_name, name, version, filename)): Path<(CacheName, String, String, String)>,
+    request: Request,
+) -> Result<Response> {
+    validate_address(&name, &version, &filename, true)?;
+    let (cache, perm) = auth_cache(&state, &req, &cache_name)?;
+    require(&perm, perm.pull)?;
+    if cache.is_public {
+        req.set_public_cache();
+    }
+    let is_latest = version == LATEST;
+    let artifact: ArtifactRow = if is_latest {
+        let latest = state
+            .db
+            .get_latest_artifact(cache.id, &name)?
+            .ok_or_else(ServerError::not_found)?;
+        if latest.filename != filename {
+            return Err(ServerError::not_found());
+        }
+        latest
+    } else {
+        state
+            .db
+            .find_artifact(cache.id, &name, &version, &filename)?
+            .ok_or_else(ServerError::not_found)?
+    };
+
+    let sha_hex = hex::encode(&artifact.sha256);
+    let facts = ServeFacts {
+        etag: format!("\"{sha_hex}\""),
+        last_modified: http_date(artifact.created_at / 1000),
+        cache_control: if is_latest {
+            "no-cache"
+        } else {
+            "public, max-age=31536000, immutable"
+        },
+        resolved_version: if is_latest {
+            Some(artifact.version.clone())
+        } else {
+            None
+        },
+    };
+    let validators = validator_headers(&facts);
+    let headers = request.headers();
+
+    // If-None-Match is evaluated before Range.
+    if let Some(inm) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    {
+        let matched = inm.split(',').any(|candidate| {
+            let candidate = candidate.trim();
+            candidate == facts.etag || candidate == format!("W/{}", facts.etag) || candidate == "*"
+        });
+        if matched {
+            let mut res = StatusCode::NOT_MODIFIED.into_response();
+            res.headers_mut().extend(validators.clone());
+            return Ok(res);
+        }
+    }
+
+    let size = artifact.size as u64;
+    let remote = state.storage.artifact_file(cache.id, &sha_hex);
+
+    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let if_range_ok = match headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()) {
+        None => true,
+        Some(v) => v == facts.etag,
+    };
+    let outcome = if if_range_ok {
+        range_header
+            .map(|r| parse_range(r, size))
+            .unwrap_or(RangeOutcome::Full)
+    } else {
+        RangeOutcome::Full
+    };
+
+    let mut body_headers = validators.clone();
+    body_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&artifact.content_type).unwrap(),
+    );
+    body_headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"{}\"", artifact.filename)).unwrap(),
+    );
+
+    match outcome {
+        RangeOutcome::Unsatisfiable => {
+            let mut res = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            res.headers_mut().extend(validators);
+            res.headers_mut().insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes */{size}")).unwrap(),
+            );
+            Ok(res)
+        }
+        RangeOutcome::Single(start, end) => {
+            let len = end - start + 1;
+            let bytes = state
+                .storage
+                .download_range(&remote, start, len)
+                .await
+                .map_err(ServerError::internal)?;
+            if bytes.len() as u64 != len {
+                return Err(ServerError::internal(anyhow!(
+                    "Short read from storage while serving artifact range"
+                )));
+            }
+            let mut res = (StatusCode::PARTIAL_CONTENT, bytes).into_response();
+            res.headers_mut().extend(body_headers);
+            res.headers_mut().insert(
+                header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!("bytes {start}-{end}/{size}")).unwrap(),
+            );
+            res.headers_mut().insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&len.to_string()).unwrap(),
+            );
+            Ok(res)
+        }
+        RangeOutcome::Full => {
+            // A missing object is a storage error (500), never a 404.
+            state
+                .storage
+                .download_range(&remote, 0, 1)
+                .await
+                .map_err(ServerError::internal)?;
+            match state
+                .storage
+                .download(&remote, !cache.is_public)
+                .await
+                .map_err(ServerError::internal)?
+            {
+                Download::Url(url) => {
+                    let mut res = Redirect::temporary(&url).into_response();
+                    res.headers_mut().extend(validators);
+                    Ok(res)
+                }
+                Download::Bytes(bytes) => {
+                    let mut res = bytes.into_response();
+                    res.headers_mut().extend(body_headers);
+                    res.headers_mut().insert(
+                        header::CONTENT_LENGTH,
+                        HeaderValue::from_str(&size.to_string()).unwrap(),
+                    );
+                    Ok(res)
+                }
+            }
+        }
+    }
+}
+
+// ---- Delete -------------------------------------------------------------------
+
+pub async fn delete_artifact(
+    State(state): State<Arc<AppState>>,
+    Extension(req): Extension<Arc<ReqState>>,
+    Path((cache_name, name, version, filename)): Path<(CacheName, String, String, String)>,
+) -> Result<Response> {
+    validate_address(&name, &version, &filename, false)?;
+    let (cache, perm) = auth_cache(&state, &req, &cache_name)?;
+    require(&perm, perm.delete)?;
+    let artifact = state
+        .db
+        .find_artifact(cache.id, &name, &version, &filename)?
+        .ok_or_else(ServerError::not_found)?;
+    let remaining = state.db.delete_artifact_settle_latest(&artifact)?;
+    if remaining == 0 {
+        let remote = state
+            .storage
+            .artifact_file(cache.id, &hex::encode(&artifact.sha256));
+        if let Err(e) = state.storage.delete_if_present(&remote).await {
+            eprintln!("Failed to delete artifact object {}: {e}", remote.id());
+        }
+    }
+    Ok(StatusCode::OK.into_response())
+}
