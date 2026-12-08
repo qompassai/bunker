@@ -39,10 +39,11 @@ use axum::extract::{Extension, Path};
 use axum::http::HeaderMap;
 use axum::Json;
 use bunker::api::v1::artifacts::{
-    ArtifactUploadRequest, ArtifactUploadResponse, BUNKER_ARTIFACT_INFO, BUNKER_ARTIFACT_SHA256,
-    BUNKER_ARTIFACT_SIZE,
+    artifact_signature_message, ArtifactUploadRequest, ArtifactUploadResponse,
+    BUNKER_ARTIFACT_INFO, BUNKER_ARTIFACT_SHA256, BUNKER_ARTIFACT_SIZE,
 };
 use bunker::cache::CacheName;
+use bunker::signing::NixKeypair;
 use bunker::stream::StreamHasher;
 use chrono::{Duration, Utc};
 use futures::StreamExt;
@@ -133,6 +134,7 @@ pub(crate) async fn upload_artifact(
         expected_sha256,
         expected_size,
         max_size: state.config().artifacts.max_size,
+        cache_keys_dir: state.config().signing.cache_keys_dir.clone(),
     };
 
     let response = upload_artifact_inner(
@@ -164,6 +166,11 @@ pub(crate) struct UploadParams<'a> {
 
     /// The server's maximum artifact size for this upload.
     pub(crate) max_size: u64,
+
+    /// The configured cache-keys directory, for resolving the
+    /// cache's signing keypair under the custody rules
+    /// (`signing.cache-keys-dir`); `None` keeps database custody.
+    pub(crate) cache_keys_dir: Option<std::path::PathBuf>,
 }
 
 /// The upload itself, split from the HTTP plumbing so tests can
@@ -208,6 +215,12 @@ pub(crate) async fn upload_artifact_inner(
         })
         .await?;
 
+    // The completed upload is signed with the cache's classical
+    // keypair (audit A1): the signature is computed over the
+    // artifact's identity and the digest of the bytes actually
+    // received, and recorded on the artifact row.
+    let keypair = cache.keypair_from(params.cache_keys_dir.as_deref())?;
+
     let now = Utc::now();
     let upload = artifact_upload::ActiveModel {
         cache_id: Set(cache.id),
@@ -227,7 +240,16 @@ pub(crate) async fn upload_artifact_inner(
 
     // From here on the upload row exists; every failure path must
     // resolve it as failed rather than leave it receiving forever.
-    let result = receive_and_store(database, storage, cache.id, upload.id, params, body).await;
+    let result = receive_and_store(
+        database,
+        storage,
+        cache.id,
+        &keypair,
+        upload.id,
+        params,
+        body,
+    )
+    .await;
 
     match result {
         Ok(response) => {
@@ -249,6 +271,7 @@ async fn receive_and_store(
     database: &DatabaseConnection,
     storage: &dyn StorageBackend,
     cache_id: i64,
+    keypair: &NixKeypair,
     upload_id: i64,
     params: &UploadParams<'_>,
     body: Body,
@@ -336,6 +359,20 @@ async fn receive_and_store(
         }
     }
 
+    // Sign the artifact's identity and the digest of the bytes
+    // actually received, with the cache's classical keypair. The
+    // signature is recorded on the artifact row and served with
+    // the download, so a client can verify it against the cache's
+    // public key instead of trusting the digest this same server
+    // declares (audit A1 / census S-1).
+    let signature = keypair.sign(&artifact_signature_message(
+        &request.name,
+        &request.version,
+        &request.filename,
+        &hex::encode(sha256),
+        size,
+    ));
+
     let final_key = artifact_key(cache_id, &sha256);
 
     // Re-uploads are resolved before any state changes: identical
@@ -372,6 +409,21 @@ async fn receive_and_store(
             move_object(storage, &temp_key, &final_key).await?;
         }
 
+        // Backfill the signature for an artifact recorded before
+        // artifact signing existed (or signed under a rotated
+        // key): the content is identical by the check above, so
+        // the fresh signature covers the same message.
+        let mut existing = existing;
+        if existing.signature.as_deref() != Some(signature.as_str()) {
+            let mut update: artifact::ActiveModel = existing.clone().into();
+            update.signature = Set(Some(signature));
+            update.updated_at = Set(now);
+            existing = update
+                .update(database)
+                .await
+                .map_err(ServerError::database_error)?;
+        }
+
         return Ok(response_from(request, &existing));
     }
 
@@ -401,6 +453,7 @@ async fn receive_and_store(
         filename: Set(request.filename.clone()),
         size: Set(size as i64),
         sha256: Set(sha256.to_vec()),
+        signature: Set(Some(signature)),
         content_type: Set(artifact_content_type(&request.filename).to_owned()),
         created_at: Set(now),
         updated_at: Set(now),
@@ -782,6 +835,7 @@ fn response_from(
         filename: artifact.filename.clone(),
         sha256: hex::encode(&artifact.sha256),
         size: artifact.size as u64,
+        signature: artifact.signature.clone(),
     }
 }
 
@@ -1007,6 +1061,8 @@ mod tests {
         storage: LocalBackend,
         root: PathBuf,
         cache_id: i64,
+        /// The public half of the test cache's signing keypair.
+        public_key: String,
     }
 
     async fn rig(test: &str) -> Rig {
@@ -1032,9 +1088,13 @@ mod tests {
         let storage = LocalBackend::new(storage_config).await.unwrap();
 
         let now = Utc::now();
+        // A real keypair: uploads are signed with the cache's key,
+        // so the rig's cache row must carry a parseable one.
+        let keypair = NixKeypair::generate(CACHE_NAME).unwrap();
+        let public_key = keypair.export_public_key();
         let cache = cache::ActiveModel {
             name: Set(CACHE_NAME.to_owned()),
-            keypair: Set("test-keypair".to_owned()),
+            keypair: Set(keypair.export_keypair()),
             is_public: Set(false),
             store_dir: Set("/nix/store".to_owned()),
             priority: Set(40),
@@ -1053,6 +1113,7 @@ mod tests {
             storage,
             root,
             cache_id: cache.id,
+            public_key,
         }
     }
 
@@ -1159,6 +1220,7 @@ mod tests {
                 expected_sha256: None,
                 expected_size: None,
                 max_size: 1 << 30,
+                cache_keys_dir: None,
             },
             body,
         )
@@ -1311,6 +1373,7 @@ mod tests {
                 expected_sha256: Some(digest),
                 expected_size: Some(BODY.len() as u64),
                 max_size: 1 << 30,
+                cache_keys_dir: None,
             },
             Body::from(BODY),
         )
@@ -1342,6 +1405,7 @@ mod tests {
                 expected_sha256: Some(wrong),
                 expected_size: None,
                 max_size: 1 << 30,
+                cache_keys_dir: None,
             },
             Body::from(BODY),
         )
@@ -1371,6 +1435,7 @@ mod tests {
                 expected_sha256: None,
                 expected_size: Some((BODY.len() + 1) as u64),
                 max_size: 1 << 30,
+                cache_keys_dir: None,
             },
             Body::from(BODY),
         )
@@ -1519,6 +1584,7 @@ mod tests {
                 expected_sha256: None,
                 expected_size: None,
                 max_size: 16,
+                cache_keys_dir: None,
             },
             Body::from(BODY),
         )
@@ -1927,4 +1993,146 @@ mod tests {
 
         tokio::fs::remove_dir_all(&rig.root).await.ok();
     }
+    // --- Artifact signing (audit A1 / census S-1) ---
+
+    #[tokio::test]
+    async fn upload_signs_artifact_with_cache_key() {
+        // Validation: a completed upload carries a signature that
+        // verifies against the cache's public key over the
+        // artifact's identity, digest and size; the stored row
+        // carries the same signature.
+        use bunker::api::v1::artifacts::verify_artifact_signature;
+
+        let rig = rig("signs-artifact").await;
+        let response = upload(&rig, &push_auth(), &default_request(), Body::from(BODY))
+            .await
+            .unwrap();
+
+        let signature = response.signature.clone().expect("upload must be signed");
+        verify_artifact_signature(
+            &rig.public_key,
+            &response.name,
+            &response.version,
+            &response.filename,
+            &response.sha256,
+            response.size,
+            &signature,
+        )
+        .expect("signature must verify against the cache public key");
+
+        let rows = artifact_rows(&rig).await;
+        assert_eq!(1, rows.len());
+        assert_eq!(Some(signature), rows[0].signature);
+
+        tokio::fs::remove_dir_all(&rig.root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn artifact_signature_rejects_wrong_key_and_tampering() {
+        // Adversarial: the signature must not verify under another
+        // cache's key, nor over a tampered digest, size or version.
+        use bunker::api::v1::artifacts::verify_artifact_signature;
+
+        let rig = rig("signature-adversarial").await;
+        let response = upload(&rig, &push_auth(), &default_request(), Body::from(BODY))
+            .await
+            .unwrap();
+        let signature = response.signature.clone().unwrap();
+
+        let other_key = NixKeypair::generate("other-cache")
+            .unwrap()
+            .export_public_key();
+        assert!(verify_artifact_signature(
+            &other_key,
+            &response.name,
+            &response.version,
+            &response.filename,
+            &response.sha256,
+            response.size,
+            &signature,
+        )
+        .is_err());
+
+        let tampered_sha = {
+            let mut bytes = response.sha256.clone().into_bytes();
+            bytes[0] = if bytes[0] == b'0' { b'1' } else { b'0' };
+            String::from_utf8(bytes).unwrap()
+        };
+        assert!(verify_artifact_signature(
+            &rig.public_key,
+            &response.name,
+            &response.version,
+            &response.filename,
+            &tampered_sha,
+            response.size,
+            &signature,
+        )
+        .is_err());
+
+        assert!(verify_artifact_signature(
+            &rig.public_key,
+            &response.name,
+            &response.version,
+            &response.filename,
+            &response.sha256,
+            response.size + 1,
+            &signature,
+        )
+        .is_err());
+
+        assert!(verify_artifact_signature(
+            &rig.public_key,
+            &response.name,
+            "9.9.9",
+            &response.filename,
+            &response.sha256,
+            response.size,
+            &signature,
+        )
+        .is_err());
+
+        tokio::fs::remove_dir_all(&rig.root).await.ok();
+    }
+
+    #[tokio::test]
+    async fn reupload_backfills_missing_signature() {
+        // Validation: an artifact row recorded before signing
+        // existed (signature NULL) gains a signature when the same
+        // content is re-uploaded.
+        use bunker::api::v1::artifacts::verify_artifact_signature;
+
+        let rig = rig("signature-backfill").await;
+        let response = upload(&rig, &push_auth(), &default_request(), Body::from(BODY))
+            .await
+            .unwrap();
+
+        // Simulate a pre-signing row.
+        let rows = artifact_rows(&rig).await;
+        let mut update: artifact::ActiveModel = rows[0].clone().into();
+        update.signature = Set(None);
+        update.update(&rig.db).await.unwrap();
+
+        let reuploaded = upload(&rig, &push_auth(), &default_request(), Body::from(BODY))
+            .await
+            .unwrap();
+        assert_eq!(response.sha256, reuploaded.sha256);
+        let signature = reuploaded.signature.expect("re-upload must backfill");
+        verify_artifact_signature(
+            &rig.public_key,
+            &reuploaded.name,
+            &reuploaded.version,
+            &reuploaded.filename,
+            &reuploaded.sha256,
+            reuploaded.size,
+            &signature,
+        )
+        .unwrap();
+
+        let rows = artifact_rows(&rig).await;
+        assert_eq!(1, rows.len());
+        assert_eq!(Some(signature), rows[0].signature);
+
+        tokio::fs::remove_dir_all(&rig.root).await.ok();
+    }
+
 }

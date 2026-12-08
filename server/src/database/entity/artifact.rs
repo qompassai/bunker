@@ -64,6 +64,15 @@ pub struct Model {
     #[sea_orm(column_type = "String(Some(128))")]
     pub content_type: String,
 
+    /// The cache's classical Ed25519 signature over the artifact's
+    /// identity and digest (`bunker::api::v1::artifacts::
+    /// artifact_signature_message`), in the stock Nix `name:base64`
+    /// format, recorded when the upload completed.
+    ///
+    /// `None` only for artifacts recorded before artifact signing
+    /// existed; re-uploading the artifact backfills it.
+    pub signature: Option<String>,
+
     /// Timestamp when the artifact was created.
     pub created_at: ChronoDateTimeUtc,
 

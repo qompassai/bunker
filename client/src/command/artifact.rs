@@ -136,7 +136,14 @@ async fn pull_artifact(args: &Pull) -> Result<()> {
         .unwrap_or_else(|| PathBuf::from(&args.file));
 
     let downloaded = api
-        .download_artifact(cache_name, &args.name, &args.version, &args.file, &dest)
+        .download_artifact(
+            cache_name,
+            &args.name,
+            &args.version,
+            &args.file,
+            &dest,
+            cache_config.public_key.as_deref(),
+        )
         .await?;
 
     println!(
@@ -189,6 +196,9 @@ async fn push_artifact(args: &Push) -> Result<()> {
     );
     println!("sha256: {}", response.sha256);
     println!("size: {} bytes", response.size);
+    if let Some(signature) = &response.signature {
+        println!("signature: {}", signature);
+    }
 
     Ok(())
 }

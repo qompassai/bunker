@@ -59,6 +59,11 @@ const LATEST_VERSION: &str = "latest";
 /// resolved to, so logs and clients can see what was served.
 const X_BUNKER_ARTIFACT_VERSION: HeaderName = HeaderName::from_static("x-bunker-artifact-version");
 
+/// The artifact signature header, carrying the cache's classical
+/// Ed25519 signature over the artifact's identity and digest.
+const X_BUNKER_ARTIFACT_SIGNATURE: HeaderName =
+    HeaderName::from_static("x-bunker-artifact-signature");
+
 /// Cache-Control for versioned artifact URLs: the bytes behind
 /// a versioned URL never change, so clients may cache forever.
 const CACHE_CONTROL_VERSIONED: &str = "public, max-age=31536000, immutable";
@@ -242,6 +247,14 @@ struct ServeFacts {
     /// The artifact's SHA-256 digest: the ETag's source and
     /// the storage key's input.
     digest: [u8; 32],
+
+    /// The artifact's signature, recorded at upload time.
+    ///
+    /// `None` only for artifacts recorded before artifact
+    /// signing existed that have not been re-uploaded since;
+    /// those responses carry no signature header, and a client
+    /// verifying signatures refuses them.
+    signature: Option<String>,
 }
 
 impl ServeFacts {
@@ -276,6 +289,7 @@ impl ServeFacts {
             resolved_version: via_latest.then(|| artifact.version.clone()),
             size,
             digest,
+            signature: artifact.signature.clone(),
         })
     }
 
@@ -303,6 +317,9 @@ impl ServeFacts {
         );
         if let Some(version) = &self.resolved_version {
             headers.insert(X_BUNKER_ARTIFACT_VERSION, header_value(version)?);
+        }
+        if let Some(signature) = &self.signature {
+            headers.insert(X_BUNKER_ARTIFACT_SIGNATURE, header_value(signature)?);
         }
         Ok(headers)
     }
@@ -648,6 +665,8 @@ mod tests {
         storage: RecordingBackend,
         root: PathBuf,
         cache_id: i64,
+        /// The public half of the test cache's signing keypair.
+        public_key: String,
     }
 
     impl Rig {
@@ -690,9 +709,13 @@ mod tests {
         };
 
         let now = Utc::now();
+        // A real keypair: uploads are signed with the cache's key,
+        // so the rig's cache row must carry a parseable one.
+        let keypair = bunker::signing::NixKeypair::generate(CACHE_NAME).unwrap();
+        let public_key = keypair.export_public_key();
         let cache = cache::ActiveModel {
             name: Set(CACHE_NAME.to_owned()),
-            keypair: Set("test-keypair".to_owned()),
+            keypair: Set(keypair.export_keypair()),
             is_public: Set(public),
             store_dir: Set("/nix/store".to_owned()),
             priority: Set(40),
@@ -711,6 +734,7 @@ mod tests {
             storage,
             root,
             cache_id: cache.id,
+            public_key,
         }
     }
 
@@ -766,6 +790,7 @@ mod tests {
                 expected_sha256: None,
                 expected_size: None,
                 max_size: 1 << 30,
+                cache_keys_dir: None,
             },
             Body::from(body),
         )
@@ -1280,4 +1305,46 @@ mod tests {
 
         tokio::fs::remove_dir_all(&rig.root).await.ok();
     }
+    #[tokio::test]
+    async fn serves_artifact_signature_header_that_verifies() {
+        // Validation (audit A1): the download response carries the
+        // artifact's signature, and it verifies against the cache's
+        // public key over the identity, digest and size served.
+        use bunker::api::v1::artifacts::verify_artifact_signature;
+
+        let rig = rig("signature-header", false).await;
+        upload(&rig, "widget", "1.0.0", FILENAME, BODY).await;
+
+        let cache = cache_name();
+        let (response, _) = serve(
+            &rig,
+            &pull_auth(),
+            &request(&cache, "widget", "1.0.0", FILENAME),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let signature = response
+            .headers()
+            .get(X_BUNKER_ARTIFACT_SIGNATURE)
+            .expect("signed artifact must serve a signature header")
+            .to_str()
+            .unwrap()
+            .to_owned();
+
+        verify_artifact_signature(
+            &rig.public_key,
+            "widget",
+            "1.0.0",
+            FILENAME,
+            &sha256_hex(BODY),
+            BODY.len() as u64,
+            &signature,
+        )
+        .expect("served signature must verify against the cache public key");
+
+        tokio::fs::remove_dir_all(&rig.root).await.ok();
+    }
+
 }

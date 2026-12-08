@@ -22,8 +22,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::config::ServerConfig;
 use crate::version::BUNKER_DISTRIBUTOR;
 use bunker::api::v1::artifacts::{
-    ArtifactUploadRequest, ArtifactUploadResponse, BUNKER_ARTIFACT_INFO, BUNKER_ARTIFACT_SHA256,
-    BUNKER_ARTIFACT_SIZE,
+    verify_artifact_signature, ArtifactUploadRequest, ArtifactUploadResponse,
+    BUNKER_ARTIFACT_INFO, BUNKER_ARTIFACT_SHA256, BUNKER_ARTIFACT_SIGNATURE, BUNKER_ARTIFACT_SIZE,
 };
 use bunker::api::v1::cache_config::{CacheConfig, CreateCacheRequest};
 #[cfg(feature = "nix")]
@@ -360,6 +360,17 @@ impl ApiClient {
     /// manually, with a header-less client: the cache token is
     /// never sent to the storage host, and verification still
     /// uses the digest from the bunker server's own response.
+    ///
+    /// When `public_key` is given (the cache's classical Ed25519
+    /// public key from the cache config), the download must also
+    /// carry the server's artifact signature, and the signature
+    /// must verify over the artifact's identity, the served
+    /// digest and the served size before anything is moved into
+    /// place: the digest alone is served by the same server that
+    /// serves the bytes, so it cannot authenticate them (audit
+    /// A1). A missing or invalid signature discards the download
+    /// exactly like a digest mismatch. Without a public key the
+    /// legacy digest-only verification applies.
     pub async fn download_artifact(
         &self,
         cache: &CacheName,
@@ -367,6 +378,7 @@ impl ApiClient {
         version: &str,
         filename: &str,
         dest: &Path,
+        public_key: Option<&str>,
     ) -> Result<DownloadedArtifact> {
         validate_artifact_address(name, version, filename)?;
 
@@ -398,6 +410,14 @@ impl ApiClient {
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned)
             .unwrap_or_else(|| version.to_owned());
+        // The signature, like the digest and the resolved
+        // version, comes from the bunker server's own response —
+        // on a redirect, never from the storage host's response.
+        let served_signature = first
+            .headers()
+            .get(BUNKER_ARTIFACT_SIGNATURE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
 
         let response = if status.is_redirection() {
             let location = first
@@ -467,6 +487,35 @@ impl ApiClient {
                     "Artifact size mismatch: the server declared {} bytes but {} were downloaded. The download was discarded; nothing was written to {}.",
                     expected_len,
                     bytes_written,
+                    dest.display()
+                ));
+            }
+        }
+
+        if let Some(public_key) = public_key {
+            let signature = match &served_signature {
+                Some(signature) => signature,
+                None => {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(anyhow!(
+                        "Artifact response carries no signature, but the cache public key is known and signature verification is required. The download was discarded; nothing was written to {}.",
+                        dest.display()
+                    ));
+                }
+            };
+            if let Err(e) = verify_artifact_signature(
+                public_key,
+                name,
+                &served_version,
+                filename,
+                &expected_sha256,
+                bytes_written,
+                signature,
+            ) {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(anyhow!(
+                    "Artifact signature verification failed: {}. The download was discarded; nothing was written to {}.",
+                    e,
                     dest.display()
                 ));
             }
@@ -701,6 +750,35 @@ mod tests {
         response
     }
 
+    /// A 200 response carrying an artifact signature header,
+    /// signed by `keypair` over the served identity, digest and
+    /// size — the shape a signing bunker server produces.
+    fn signed_response(
+        body: &[u8],
+        keypair: &bunker::signing::NixKeypair,
+        name: &str,
+        version: &str,
+        filename: &str,
+    ) -> Vec<u8> {
+        let sha256 = hex::encode(Sha256::digest(body));
+        let signature = keypair.sign(&bunker::api::v1::artifacts::artifact_signature_message(
+            name,
+            version,
+            filename,
+            &sha256,
+            body.len() as u64,
+        ));
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\netag: \"{}\"\r\nx-bunker-artifact-signature: {}\r\n\r\n",
+            body.len(),
+            sha256,
+            signature
+        );
+        let mut response = head.into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
     fn redirect_response(location: &str, etag: &str) -> Vec<u8> {
         format!(
             "HTTP/1.1 307 Temporary Redirect\r\ncontent-length: 0\r\netag: {}\r\nlocation: {}\r\n\r\n",
@@ -717,7 +795,7 @@ mod tests {
         let dest = dir.join("widget.tar.gz");
 
         let downloaded = client
-            .download_artifact(&cache(), "widget", "latest", "widget.tar.gz", &dest)
+            .download_artifact(&cache(), "widget", "latest", "widget.tar.gz", &dest, None)
             .await
             .unwrap();
 
@@ -751,7 +829,7 @@ mod tests {
         let dest = dir.join("widget.tar.gz");
 
         let err = client
-            .download_artifact(&cache(), "widget", "1.0.0", "widget.tar.gz", &dest)
+            .download_artifact(&cache(), "widget", "1.0.0", "widget.tar.gz", &dest, None)
             .await
             .unwrap_err();
 
@@ -783,7 +861,7 @@ mod tests {
         let dest = dir.join("widget.tar.gz");
 
         let downloaded = client
-            .download_artifact(&cache(), "widget", "1.0.0", "widget.tar.gz", &dest)
+            .download_artifact(&cache(), "widget", "1.0.0", "widget.tar.gz", &dest, None)
             .await
             .unwrap();
 
@@ -815,7 +893,7 @@ mod tests {
         let dest = dir.join("widget.tar.gz");
 
         let err = client
-            .download_artifact(&cache(), "widget", "1.0.0", "widget.tar.gz", &dest)
+            .download_artifact(&cache(), "widget", "1.0.0", "widget.tar.gz", &dest, None)
             .await
             .unwrap_err();
 
@@ -841,10 +919,115 @@ mod tests {
         let dest = dir.join("widget.tar.gz");
 
         let result = client
-            .download_artifact(&cache(), "widget", "1.0.0", "widget.tar.gz", &dest)
+            .download_artifact(&cache(), "widget", "1.0.0", "widget.tar.gz", &dest, None)
             .await;
 
         assert!(result.is_err());
+        assert!(!dest.exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn downloads_and_verifies_valid_signature() {
+        // Validation: with the cache public key known, a download
+        // whose signature verifies succeeds.
+        let keypair = bunker::signing::NixKeypair::generate("test-cache").unwrap();
+        let public_key = keypair.export_public_key();
+        let server = fake_server(|_| {
+            vec![signed_response(BODY, &keypair, "widget", "1.0.0", "widget.tar.gz")]
+        })
+        .await;
+        let client = test_client(&server.base);
+        let dir = dest_dir("signed-ok");
+        let dest = dir.join("widget.tar.gz");
+
+        let downloaded = client
+            .download_artifact(
+                &cache(),
+                "widget",
+                "1.0.0",
+                "widget.tar.gz",
+                &dest,
+                Some(&public_key),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(downloaded.bytes_written, BODY.len() as u64);
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), BODY);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn rejects_signature_from_wrong_key() {
+        // Adversarial: the response is signed by a different key
+        // than the cache's — the digest matches, the signature
+        // must not.
+        let signer = bunker::signing::NixKeypair::generate("test-cache").unwrap();
+        let cache_keypair = bunker::signing::NixKeypair::generate("test-cache").unwrap();
+        let public_key = cache_keypair.export_public_key();
+        let server = fake_server(|_| {
+            vec![signed_response(BODY, &signer, "widget", "1.0.0", "widget.tar.gz")]
+        })
+        .await;
+        let client = test_client(&server.base);
+        let dir = dest_dir("signed-wrong-key");
+        let dest = dir.join("widget.tar.gz");
+
+        let err = client
+            .download_artifact(
+                &cache(),
+                "widget",
+                "1.0.0",
+                "widget.tar.gz",
+                &dest,
+                Some(&public_key),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{:?}", err).contains("signature verification failed"),
+            "{:?}",
+            err
+        );
+        assert!(!dest.exists());
+        assert!(!dir.join("widget.tar.gz.part").exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_signature_when_key_known() {
+        // Adversarial: an unsigned response (a pre-signing server,
+        // or a stripped header) is refused when the caller holds
+        // the cache public key.
+        let keypair = bunker::signing::NixKeypair::generate("test-cache").unwrap();
+        let public_key = keypair.export_public_key();
+        let server = fake_server(|_| vec![ok_response(BODY, &etag_of(BODY), None)]).await;
+        let client = test_client(&server.base);
+        let dir = dest_dir("signed-missing");
+        let dest = dir.join("widget.tar.gz");
+
+        let err = client
+            .download_artifact(
+                &cache(),
+                "widget",
+                "1.0.0",
+                "widget.tar.gz",
+                &dest,
+                Some(&public_key),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{:?}", err).contains("no signature"),
+            "{:?}",
+            err
+        );
         assert!(!dest.exists());
 
         std::fs::remove_dir_all(&dir).ok();
