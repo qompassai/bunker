@@ -144,6 +144,26 @@ interval = "12 hours"
 # By default it's 1 GiB.
 #max-size = 1073741824
 
+# Default artifact retention: keep this many newest versions
+# of each artifact name (audit A3). The garbage collector
+# prunes older versions, except the version the `latest`
+# pointer names and versions an operator has pinned.
+#
+# Zero (default) disables the keep-last dimension unless a
+# cache sets its own value. A cache's own value (set through
+# the cache-config API) overrides this default; an explicit
+# zero there disables the dimension for that cache.
+#default-keep-last = 0
+
+# Default artifact retention: prune artifacts recorded longer
+# ago than this (audit A3), with the same `latest` and pinned
+# exemptions as above. Both dimensions must agree before an
+# artifact is pruned.
+#
+# Zero (default) disables the max-age dimension unless a
+# cache sets its own value.
+#default-max-age = "0 seconds"
+
 # Cache signing
 [signing]
 # Hybrid signing key (Ed25519 + ML-DSA-65), served as an additional

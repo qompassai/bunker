@@ -17,6 +17,8 @@ mod m20230112_000006_add_nar_completeness_hint;
 mod m20261013_000001_create_artifact_tables;
 mod m20261208_000001_add_artifact_signature;
 mod m20261208_000002_add_cache_public_key;
+mod m20261208_000003_add_artifact_provenance;
+mod m20261208_000004_add_cache_artifact_retention;
 
 pub struct Migrator;
 
@@ -39,6 +41,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261013_000001_create_artifact_tables::Migration),
             Box::new(m20261208_000001_add_artifact_signature::Migration),
             Box::new(m20261208_000002_add_cache_public_key::Migration),
+            Box::new(m20261208_000003_add_artifact_provenance::Migration),
+            Box::new(m20261208_000004_add_cache_artifact_retention::Migration),
         ]
     }
 }

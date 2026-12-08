@@ -41,6 +41,14 @@ pub struct CacheConfig {
     pub upstream_cache_key_names: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retention_period: Option<RetentionPeriodConfig>,
+    /// The cache's artifact retention policy (audit A3).
+    ///
+    /// Served only when at least one dimension is set on the
+    /// cache itself; an absent field means the cache inherits
+    /// both dimensions from the server-wide `[artifacts]`
+    /// defaults.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_retention: Option<ArtifactRetentionConfig>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub enum KeypairConfig {
@@ -51,6 +59,37 @@ pub enum KeypairConfig {
 pub enum RetentionPeriodConfig {
     Global,
     Period(u32),
+}
+
+/// The artifact retention policy of a cache (audit A3), in the
+/// same Global-or-explicit shape as [`RetentionPeriodConfig`].
+///
+/// Each dimension is independent: `Global` inherits the
+/// server-wide `[artifacts]` default, an explicit value sets
+/// the dimension for this cache, and an explicit zero disables
+/// the dimension for this cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRetentionConfig {
+    /// Keep this many newest versions of each artifact name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_last: Option<KeepLastConfig>,
+
+    /// Prune artifacts recorded more than this many seconds
+    /// ago.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_age: Option<MaxAgeConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeepLastConfig {
+    Global,
+    Count(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MaxAgeConfig {
+    Global,
+    Seconds(u64),
 }
 impl CacheConfig {
     pub fn blank() -> Self {
@@ -65,6 +104,7 @@ impl CacheConfig {
             priority: None,
             upstream_cache_key_names: None,
             retention_period: None,
+            artifact_retention: None,
         }
     }
 }

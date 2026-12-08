@@ -73,6 +73,30 @@ pub struct Model {
     /// existed; re-uploading the artifact backfills it.
     pub signature: Option<String>,
 
+    /// The derivation that produced this artifact, when the
+    /// upload declared provenance (audit A4): the `.drv` path
+    /// of the build. Provenance is recorded at publish time and
+    /// covered by the artifact's signature (the
+    /// `bunker-artifact/2` message) whenever it is present.
+    ///
+    /// `None` for uploads that declared no provenance.
+    pub provenance_drv_path: Option<String>,
+
+    /// The store path the producing build was built to, when
+    /// the upload declared provenance (audit A4).
+    pub provenance_store_path: Option<String>,
+
+    /// The system the producing build was built for (e.g.
+    /// `x86_64-linux`), when the upload declared provenance
+    /// (audit A4).
+    pub provenance_system: Option<String>,
+
+    /// Whether the artifact is pinned against retention
+    /// pruning (audit A3). A pinned artifact is never pruned
+    /// by the retention pass, however old it is or however
+    /// many newer versions exist.
+    pub pinned: bool,
+
     /// Timestamp when the artifact was created.
     pub created_at: ChronoDateTimeUtc,
 

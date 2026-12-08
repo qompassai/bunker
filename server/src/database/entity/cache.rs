@@ -65,6 +65,23 @@ pub struct Model {
 
     /// The retention period of the cache, in seconds.
     pub retention_period: Option<i32>,
+
+    /// The artifact retention policy of the cache (audit A3):
+    /// keep this many newest versions of each artifact name.
+    ///
+    /// `None` inherits the server-wide default from the
+    /// `[artifacts]` configuration; `Some(0)` disables the
+    /// keep-last dimension for this cache.
+    pub artifact_retention_keep_last: Option<i32>,
+
+    /// The artifact retention policy of the cache (audit A3):
+    /// prune artifacts recorded more than this many seconds
+    /// ago.
+    ///
+    /// `None` inherits the server-wide default from the
+    /// `[artifacts]` configuration; `Some(0)` disables the
+    /// max-age dimension for this cache.
+    pub artifact_retention_max_age_seconds: Option<i32>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
