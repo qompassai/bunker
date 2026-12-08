@@ -141,7 +141,7 @@ async fn get_store_path_info(
         // hybrid keypair is configured, its signature is added as an
         // additional attestation for bunker-aware clients, never as a
         // replacement for the classical one.
-        let keypair = cache.keypair()?;
+        let keypair = cache.keypair_from(state.config().signing.cache_keys_dir.as_deref())?;
         narinfo.sign(&keypair);
         if let Some(hybrid_keypair) = state.config().hybrid_keypair() {
             narinfo.sign_hybrid(hybrid_keypair);

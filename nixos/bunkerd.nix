@@ -168,6 +168,25 @@ in
           default = null;
           example = "<PLACEHOLDER:hybrid-secret-key-file>";
         };
+
+        cacheKeysDir = lib.mkOption {
+          description = ''
+            Directory holding the per-cache classical secret keys, one
+            file per cache (`<cache name>.key`, mode 0600).
+
+            When set, newly created or re-keyed caches keep their
+            private keypair in this directory instead of the database;
+            the database then retains only the public key. Move
+            existing database-held keypairs with
+            `bunkeradm migrate-cache-keys`.
+
+            When unset (the default), cache keypairs keep the legacy
+            database custody.
+          '';
+          type = types.nullOr types.path;
+          default = null;
+          example = "/var/lib/bunkerd/cache-keys";
+        };
       };
 
       configFile = lib.mkOption {
@@ -257,10 +276,15 @@ in
     services.bunkerd.settings = {
       database.url = lib.mkDefault "sqlite:///var/lib/bunkerd/server.db?mode=rwc";
 
-      signing = lib.mkIf (cfg.signing.hybridSecretKeyFile != null) {
-        hybrid-key-name = cfg.signing.hybridKeyName;
-        hybrid-secret-key-file = cfg.signing.hybridSecretKeyFile;
-      };
+      signing = lib.mkMerge [
+        (lib.mkIf (cfg.signing.hybridSecretKeyFile != null) {
+          hybrid-key-name = cfg.signing.hybridKeyName;
+          hybrid-secret-key-file = cfg.signing.hybridSecretKeyFile;
+        })
+        (lib.mkIf (cfg.signing.cacheKeysDir != null) {
+          cache-keys-dir = cfg.signing.cacheKeysDir;
+        })
+      ];
 
       storage = lib.mkDefault {
         type = "local";

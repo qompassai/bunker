@@ -144,6 +144,20 @@ interval = "12 hours"
 # By default it's 1 GiB.
 #max-size = 1073741824
 
+# Cache signing
+[signing]
+# Hybrid signing key (Ed25519 + ML-DSA-65), served as an additional
+# narinfo attestation alongside the unconditional classical
+# signature. Both settings must be set together, or neither.
+#hybrid-key-name = "cache.example.org-hybrid-1"
+#hybrid-secret-key-file = "/var/lib/bunkerd/hybrid-secret.key"
+
+# Directory holding the per-cache classical secret keys, one file
+# per cache (<cache name>.key, mode 0600). When set, new caches
+# keep their private keypair here instead of in the database;
+# move existing caches with `bunkeradm migrate-cache-keys`.
+#cache-keys-dir = "/var/lib/bunkerd/cache-keys"
+
 [jwt]
 # WARNING: Changing _anything_ in this section will break any existing
 # tokens. If you need to regenerate them, ensure that you use the the

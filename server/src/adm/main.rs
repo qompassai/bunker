@@ -9,6 +9,7 @@ use enum_as_inner::EnumAsInner;
 use bunker_server::config;
 use command::generate_hybrid_key::{self, GenerateHybridKey};
 use command::make_token::{self, MakeToken};
+use command::migrate_cache_keys::{self, MigrateCacheKeys};
 use command::show_hybrid_public_key::{self, ShowHybridPublicKey};
 
 /// Bunker server administration utilities.
@@ -29,6 +30,7 @@ pub struct Opts {
 pub enum Command {
     GenerateHybridKey(GenerateHybridKey),
     MakeToken(MakeToken),
+    MigrateCacheKeys(MigrateCacheKeys),
     ShowHybridPublicKey(ShowHybridPublicKey),
 }
 
@@ -46,6 +48,10 @@ async fn main() -> Result<()> {
         Command::MakeToken(_) => {
             let config = config::load_config(opts.config.as_deref(), false).await?;
             make_token::run(config, opts).await?
+        }
+        Command::MigrateCacheKeys(args) => {
+            let config = config::load_config(opts.config.as_deref(), false).await?;
+            migrate_cache_keys::run(config, args).await?
         }
     }
 

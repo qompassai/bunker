@@ -1,7 +1,7 @@
 //! Cache configuration endpoint.
 
 use crate::api::v1::artifacts::reap_cache_artifact_objects;
-use crate::database::entity::cache::{self, Entity as Cache};
+use crate::database::entity::cache::{self, write_cache_keypair_file, Entity as Cache};
 use crate::database::entity::Json as DbJson;
 use crate::error::{ErrorKind, ServerError, ServerResult};
 use crate::{RequestState, State};
@@ -17,6 +17,26 @@ use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tracing::instrument;
+/// Persists a cache keypair under the configured custody rules
+/// (census S-3), returning the `(keypair, public_key)` column
+/// values to store: with a cache-keys directory configured, the
+/// private keypair goes to its custody file and the database
+/// keeps only the public key; without one, the keypair keeps the
+/// legacy database custody and no public key is recorded.
+fn persist_keypair(
+    state: &State,
+    cache_name: &CacheName,
+    keypair: &NixKeypair,
+) -> ServerResult<(String, Option<String>)> {
+    match &state.config().signing.cache_keys_dir {
+        Some(dir) => {
+            write_cache_keypair_file(dir, cache_name.as_str(), keypair)?;
+            Ok((String::new(), Some(keypair.export_public_key())))
+        }
+        None => Ok((keypair.export_keypair(), None)),
+    }
+}
+
 #[instrument(skip_all, fields(cache_name))]
 pub(crate) async fn get_cache_config(
     Extension(state): Extension<State>,
@@ -34,7 +54,7 @@ pub(crate) async fn get_cache_config(
     // F-1: `public_key` is always the cache's classical Ed25519 key —
     // the only key a stock Nix client can use. The hybrid key, when
     // configured, is served additionally under `hybrid_public_key`.
-    let public_key = cache.keypair()?.export_public_key();
+    let public_key = cache.public_key_from(state.config().signing.cache_keys_dir.as_deref())?;
     let hybrid_public_key = state
         .config()
         .hybrid_keypair()
@@ -85,7 +105,9 @@ pub(crate) async fn configure_cache(
             KeypairConfig::Generate => NixKeypair::generate(cache_name.as_str())?,
             KeypairConfig::Keypair(k) => k,
         };
-        update.keypair = Set(keypair.export_keypair());
+        let (db_keypair, public_key) = persist_keypair(&state, &cache_name, &keypair)?;
+        update.keypair = Set(db_keypair);
+        update.public_key = Set(public_key);
         modified = true;
     }
     if let Some(is_public) = payload.is_public {
@@ -211,10 +233,12 @@ pub(crate) async fn create_cache(
         KeypairConfig::Generate => NixKeypair::generate(cache_name.as_str())?,
         KeypairConfig::Keypair(k) => k,
     };
+    let (db_keypair, public_key) = persist_keypair(&state, &cache_name, &keypair)?;
 
     let num_inserted = Cache::insert(cache::ActiveModel {
         name: Set(cache_name.to_string()),
-        keypair: Set(keypair.export_keypair()),
+        keypair: Set(db_keypair),
+        public_key: Set(public_key),
         is_public: Set(payload.is_public),
         store_dir: Set(payload.store_dir),
         priority: Set(payload.priority),

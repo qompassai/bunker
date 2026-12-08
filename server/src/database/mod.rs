@@ -1,3 +1,4 @@
+pub mod cache_key_migration;
 pub mod entity;
 pub mod migration;
 

@@ -261,6 +261,20 @@ pub struct SigningConfig {
     #[serde(rename = "hybrid-secret-key-file")]
     #[serde(default = "Default::default")]
     pub hybrid_secret_key_file: Option<PathBuf>,
+
+    /// Directory holding the per-cache classical secret keys, one
+    /// file per cache (`<cache name>.key`, canonical
+    /// `{name}:{base64}` format, mode 0600).
+    ///
+    /// When configured, newly created or re-keyed caches keep
+    /// their private keypair in this directory instead of the
+    /// database (census S-3); the database then retains only the
+    /// public key. Existing database-held keypairs are moved by
+    /// `bunkeradm migrate-cache-keys`. When not configured, caches
+    /// keep the legacy database custody.
+    #[serde(rename = "cache-keys-dir")]
+    #[serde(default = "Default::default")]
+    pub cache_keys_dir: Option<PathBuf>,
 }
 
 /// Database connection configuration.
