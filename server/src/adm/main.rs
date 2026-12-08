@@ -51,7 +51,7 @@ async fn main() -> Result<()> {
         }
         Command::MigrateCacheKeys(args) => {
             let config = config::load_config(opts.config.as_deref(), false).await?;
-            migrate_cache_keys::run(config, args).await?
+            migrate_cache_keys::run(config, &args).await?
         }
     }
 
