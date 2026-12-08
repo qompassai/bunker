@@ -105,6 +105,7 @@ impl Model {
             references: self.references.0.to_owned(),
             deriver: self.deriver.to_owned(),
             signature: None,
+            extra_signatures: Vec::new(),
             ca: self.ca.to_owned(),
         })
     }

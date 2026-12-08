@@ -136,11 +136,15 @@ async fn get_store_path_info(
     let mut narinfo = object.to_nar_info(&nar)?;
 
     if narinfo.signature().is_none() {
+        // F-1: the cache's classical Ed25519 signature is unconditional —
+        // it is the only signature a stock Nix client can verify. When a
+        // hybrid keypair is configured, its signature is added as an
+        // additional attestation for bunker-aware clients, never as a
+        // replacement for the classical one.
+        let keypair = cache.keypair()?;
+        narinfo.sign(&keypair);
         if let Some(hybrid_keypair) = state.config().hybrid_keypair() {
             narinfo.sign_hybrid(hybrid_keypair);
-        } else {
-            let keypair = cache.keypair()?;
-            narinfo.sign(&keypair);
         }
     }
 

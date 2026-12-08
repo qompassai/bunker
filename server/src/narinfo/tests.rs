@@ -174,3 +174,104 @@ NarSize: 206104
     let narinfo = NarInfo::from_str(s).expect("Could not parse narinfo");
     assert!(narinfo.fingerprint().is_empty());
 }
+
+// --- Dual-signing (F-1) ---
+
+const DUAL_SIGN_MANIFEST: &str = r#"
+StorePath: /nix/store/xcp9cav49dmsjbwdjlmkjxj10gkpx553-hello-2.10
+URL: nar/0nqgf15qfiacfxrgm2wkw0gwwncjqqzzalj8rs14w9srkydkjsk9.nar.xz
+Compression: xz
+FileHash: sha256:0nqgf15qfiacfxrgm2wkw0gwwncjqqzzalj8rs14w9srkydkjsk9
+FileSize: 41104
+NarHash: sha256:16mvl7v0ylzcg2n3xzjn41qhzbmgcn5iyarx16nn5l2r36n2kqci
+NarSize: 206104
+References: 563528481rvhc5kxwipjmg6rqrl95mdx-glibc-2.33-56 xcp9cav49dmsjbwdjlmkjxj10gkpx553-hello-2.10
+"#;
+
+#[test]
+fn dual_sign_emits_classical_primary_and_hybrid_extra() {
+    // Validation: signing classically then hybrid yields a manifest
+    // whose first Sig line verifies with the classical public key
+    // (stock-Nix form) and whose second Sig line verifies as a hybrid
+    // attestation over the same fingerprint.
+    use bunker::signing::{HybridKeypair, HybridPublicKey};
+
+    let classical = NixKeypair::generate("dual-test-1").expect("generate classical");
+    let hybrid = HybridKeypair::generate("dual-test-hybrid-1").expect("generate hybrid");
+
+    let mut narinfo = NarInfo::from_str(DUAL_SIGN_MANIFEST).expect("parse narinfo");
+    narinfo.sign(&classical);
+    narinfo.sign_hybrid(&hybrid);
+
+    let serialized = narinfo.to_string().expect("serialize narinfo");
+    let sig_lines: Vec<&str> = serialized
+        .lines()
+        .filter(|line| line.starts_with("Sig: "))
+        .collect();
+    assert_eq!(2, sig_lines.len(), "expected two Sig lines: {serialized}");
+
+    let fingerprint = narinfo.fingerprint();
+    NixPublicKey::from_str(&classical.export_public_key())
+        .expect("classical public key")
+        .verify(&fingerprint, narinfo.signature().unwrap())
+        .expect("primary Sig must verify as classical Ed25519");
+    assert_eq!(1, narinfo.extra_signatures.len());
+    HybridPublicKey::from_str(&hybrid.export_public_key())
+        .expect("hybrid public key")
+        .verify(&fingerprint, &narinfo.extra_signatures[0])
+        .expect("extra Sig must verify as hybrid");
+
+    // Round-trip: parsing the serialized form recovers both signatures.
+    let reparsed = NarInfo::from_str(&serialized).expect("reparse narinfo");
+    assert_eq!(narinfo.signature, reparsed.signature);
+    assert_eq!(narinfo.extra_signatures, reparsed.extra_signatures);
+}
+
+#[test]
+fn sign_hybrid_alone_never_sets_primary_signature() {
+    // Adversarial (the F-1 defect shape): hybrid signing on its own
+    // must leave the primary signature unset, so no code path can
+    // produce a hybrid-only narinfo by calling sign_hybrid alone.
+    use bunker::signing::HybridKeypair;
+
+    let hybrid = HybridKeypair::generate("dual-test-hybrid-2").expect("generate hybrid");
+    let mut narinfo = NarInfo::from_str(DUAL_SIGN_MANIFEST).expect("parse narinfo");
+    narinfo.sign_hybrid(&hybrid);
+
+    assert!(narinfo.signature.is_none());
+    assert_eq!(1, narinfo.extra_signatures.len());
+}
+
+#[test]
+fn dual_sign_rejects_hybrid_signature_under_classical_key() {
+    // Adversarial: the hybrid attestation must not verify as a
+    // classical signature — the two Sig lines are not interchangeable.
+    use bunker::signing::HybridKeypair;
+
+    let classical = NixKeypair::generate("dual-test-2").expect("generate classical");
+    let hybrid = HybridKeypair::generate("dual-test-hybrid-3").expect("generate hybrid");
+
+    let mut narinfo = NarInfo::from_str(DUAL_SIGN_MANIFEST).expect("parse narinfo");
+    narinfo.sign(&classical);
+    narinfo.sign_hybrid(&hybrid);
+
+    let fingerprint = narinfo.fingerprint();
+    let classical_public = NixPublicKey::from_str(&classical.export_public_key())
+        .expect("classical public key");
+    assert!(
+        classical_public
+            .verify(&fingerprint, &narinfo.extra_signatures[0])
+            .is_err(),
+        "hybrid signature must not verify under the classical key"
+    );
+
+    // Adversarial: a tampered fingerprint fails the classical check.
+    let mut tampered = narinfo.fingerprint();
+    tampered.push(b'x');
+    assert!(
+        classical_public
+            .verify(&tampered, narinfo.signature().unwrap())
+            .is_err(),
+        "classical signature must not verify over a tampered fingerprint"
+    );
+}

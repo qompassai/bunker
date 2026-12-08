@@ -31,11 +31,14 @@ pub(crate) async fn get_cache_config(
             Ok(cache)
         })
         .await?;
-    let public_key = if let Some(hybrid_keypair) = state.config().hybrid_keypair() {
-        hybrid_keypair.export_public_key()
-    } else {
-        cache.keypair()?.export_public_key()
-    };
+    // F-1: `public_key` is always the cache's classical Ed25519 key —
+    // the only key a stock Nix client can use. The hybrid key, when
+    // configured, is served additionally under `hybrid_public_key`.
+    let public_key = cache.keypair()?.export_public_key();
+    let hybrid_public_key = state
+        .config()
+        .hybrid_keypair()
+        .map(|hybrid_keypair| hybrid_keypair.export_public_key());
     let retention_period_config = if let Some(period) = cache.retention_period {
         RetentionPeriodConfig::Period(period as u32)
     } else {
@@ -46,6 +49,7 @@ pub(crate) async fn get_cache_config(
         api_endpoint: Some(req_state.api_endpoint()?),
         keypair: None,
         public_key: Some(public_key),
+        hybrid_public_key,
         is_public: Some(cache.is_public),
         store_dir: Some(cache.store_dir),
         priority: Some(cache.priority),

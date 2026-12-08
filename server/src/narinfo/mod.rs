@@ -138,13 +138,30 @@ pub struct NarInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deriver: Option<String>,
 
-    /// The signature of the object.
+    /// The primary signature of the object.
     ///
-    /// The `Sig` field can be duplicated to include multiple
-    /// signatures, but we only support one for now.
+    /// When bunker signs a narinfo this is always the cache's classical
+    /// Ed25519 signature in the stock Nix format, so that a stock Nix
+    /// client can verify and substitute the path (F-1 ruling: the
+    /// classical signature is unconditional; the hybrid signature is
+    /// additive only, see `extra_signatures`).
     #[serde(rename = "Sig")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+
+    /// Additional signatures of the object, emitted as extra `Sig:`
+    /// lines after the primary signature.
+    ///
+    /// This carries the hybrid (Ed25519 + ML-DSA-65) attestation for
+    /// bunker-aware clients when a hybrid keypair is configured. Stock
+    /// Nix accepts a narinfo when at least one `Sig:` line verifies
+    /// against a trusted key, so the extra line does not disturb it.
+    ///
+    /// The manifest serializer cannot represent repeated keys, so this
+    /// field is skipped by serde: [`NarInfo::to_string`] appends the
+    /// extra lines and [`NarInfo::from_str`] collects them.
+    #[serde(skip)]
+    pub extra_signatures: Vec<String>,
 
     /// The content address of the object.
     #[serde(rename = "CA")]
@@ -169,13 +186,47 @@ pub enum Compression {
 
 impl NarInfo {
     /// Parses a narinfo from a string.
+    ///
+    /// A manifest may carry multiple `Sig:` lines. The first one becomes
+    /// the primary `signature`; any further ones are collected into
+    /// `extra_signatures` (the manifest parser itself accepts only one
+    /// value per key).
     pub fn from_str(manifest: &str) -> ServerResult<Self> {
-        nix_manifest::from_str(manifest)
+        let mut extra_signatures = Vec::new();
+        let mut seen_signature = false;
+        let mut kept = String::with_capacity(manifest.len());
+        for line in manifest.lines() {
+            if let Some(rest) = line.strip_prefix("Sig:") {
+                if seen_signature {
+                    extra_signatures.push(rest.trim().to_string());
+                    continue;
+                }
+                seen_signature = true;
+            }
+            kept.push_str(line);
+            kept.push('\n');
+        }
+
+        let mut nar_info: Self = nix_manifest::from_str(&kept)?;
+        nar_info.extra_signatures = extra_signatures;
+        Ok(nar_info)
     }
 
     /// Returns the serialized representation of the narinfo.
+    ///
+    /// Extra signatures are appended as additional `Sig:` lines after
+    /// the primary signature's manifest.
     pub fn to_string(&self) -> ServerResult<String> {
-        nix_manifest::to_string(self)
+        let mut output = nix_manifest::to_string(self)?;
+        for signature in &self.extra_signatures {
+            if !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str("Sig: ");
+            output.push_str(signature);
+            output.push('\n');
+        }
+        Ok(output)
     }
 
     /// Returns the signature of this object, if it exists.
@@ -196,14 +247,18 @@ impl NarInfo {
         self.signature = Some(signature);
     }
 
-    /// Signs the narinfo with a hybrid keypair and adds the signature to
-    /// the narinfo.
+    /// Signs the narinfo with a hybrid keypair and adds the signature
+    /// as an additional attestation in `extra_signatures`.
     ///
-    /// The resulting signature is always a hybrid (Ed25519 + ML-DSA-65)
-    /// signature; there is no classical-only form of this operation.
+    /// The hybrid signature never replaces the primary classical
+    /// signature: a narinfo whose only signature is a hybrid one cannot
+    /// be verified by a stock Nix client (F-1). Callers must sign with
+    /// the cache's classical keypair first (see `sign`).
     pub fn sign_hybrid(&mut self, keypair: &HybridKeypair) {
         let signature = self.sign_readonly_hybrid(keypair);
-        self.signature = Some(signature);
+        if !self.extra_signatures.contains(&signature) {
+            self.extra_signatures.push(signature);
+        }
     }
 
     /// Returns the fingerprint of the object.
@@ -261,7 +316,7 @@ impl NarInfo {
 
 impl IntoResponse for NarInfo {
     fn into_response(self) -> Response {
-        match nix_manifest::to_string(&self) {
+        match self.to_string() {
             Ok(body) => Response::builder()
                 .status(StatusCode::OK)
                 .header("Content-Type", mime::NARINFO)
