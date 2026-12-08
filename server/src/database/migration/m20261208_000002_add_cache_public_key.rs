@@ -31,4 +31,17 @@ impl MigrationTrait for Migration {
 
         Ok(())
     }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .alter_table(
+                Table::alter()
+                    .table(Entity)
+                    .drop_column(Column::PublicKey)
+                    .to_owned(),
+            )
+            .await?;
+
+        Ok(())
+    }
 }

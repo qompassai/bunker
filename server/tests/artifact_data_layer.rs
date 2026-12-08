@@ -159,8 +159,10 @@ async fn migration_up_down_round_trip() {
     // Down: rolling back the artifact migration drops exactly its
     // three tables and leaves the pre-existing schema alone.
     let migrations = Migrator::migrations();
-    let migration = migrations.last().unwrap();
-    assert_eq!(migration.name(), "m20261013_000001_create_artifact_tables");
+    let migration = migrations
+        .iter()
+        .find(|m| m.name() == "m20261013_000001_create_artifact_tables")
+        .expect("artifact tables migration must be registered");
 
     let manager = SchemaManager::new(&db);
     migration.down(&manager).await.unwrap();
