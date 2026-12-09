@@ -1,11 +1,16 @@
-//! SQLite persistence. One locked connection; the schema is an
-//! internal detail (only behavior is observable).
+//! Persistence. Two backends behind one synchronous surface:
+//! SQLite (rusqlite, one locked connection) and PostgreSQL (sync
+//! `postgres` crate over an r2d2 pool, `db::pg`). The schema is an
+//! internal detail (only behavior is observable), so the backends
+//! must agree method for method.
 
 use std::collections::HashSet;
 use std::sync::Mutex;
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension};
+
+mod pg;
 
 /// Current time in milliseconds since the epoch. All stored
 /// timestamps use this unit.
@@ -237,7 +242,24 @@ CREATE TABLE IF NOT EXISTS artifact_upload (
 ";
 
 pub struct Db {
-    conn: Mutex<Connection>,
+    backend: Backend,
+}
+
+enum Backend {
+    Sqlite(Mutex<Connection>),
+    Pg(pg::PgPool),
+}
+
+impl Db {
+    /// The locked SQLite connection. Only called on the SQLite
+    /// arm; every public method dispatches to the PG backend
+    /// before reaching its SQLite body.
+    fn sqlite_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        match &self.backend {
+            Backend::Sqlite(conn) => conn.lock().unwrap(),
+            Backend::Pg(_) => unreachable!("PG dispatch precedes every SQLite body"),
+        }
+    }
 }
 
 fn cache_from_row(r: &rusqlite::Row) -> rusqlite::Result<CacheRow> {
@@ -324,10 +346,10 @@ const ARTIFACT_COLS: &str =
 
 impl Db {
     pub fn open(url: &str) -> Result<Self> {
-        if url.starts_with("postgres") {
-            return Err(anyhow!(
-                "PostgreSQL database URLs are not supported by this build; use sqlite://"
-            ));
+        if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+            return Ok(Self {
+                backend: Backend::Pg(pg::open_pool(url)?),
+            });
         }
         let path = url
             .strip_prefix("sqlite://")
@@ -350,12 +372,15 @@ impl Db {
                 .or_else(|_| conn.execute_batch(pragma).map(|_| String::new()));
         }
         Ok(Self {
-            conn: Mutex::new(conn),
+            backend: Backend::Sqlite(Mutex::new(conn)),
         })
     }
 
     pub fn migrate(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::migrate(pool);
+        }
+        let conn = self.sqlite_conn();
         conn.execute_batch(SCHEMA)?;
         apply_column_adds(&conn)?;
         Ok(())
@@ -364,7 +389,10 @@ impl Db {
     /// Every cache row, including soft-deleted ones (custody
     /// migration must not lose a key because its cache is deleted).
     pub fn list_caches_all(&self) -> Result<Vec<CacheRow>> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::list_caches_all(pool);
+        }
+        let conn = self.sqlite_conn();
         let mut stmt = conn.prepare(&format!("SELECT {CACHE_COLS} FROM cache"))?;
         let rows = stmt.query_map([], cache_from_row)?.collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
@@ -373,7 +401,10 @@ impl Db {
     /// Records file custody for a cache: empties the keypair column
     /// (kept as the legacy marker) and records the derived public key.
     pub fn set_cache_file_custody(&self, id: i64, public_key: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::set_cache_file_custody(pool, id, public_key);
+        }
+        let conn = self.sqlite_conn();
         conn.execute(
             "UPDATE cache SET keypair = '', public_key = ?1 WHERE id = ?2",
             params![public_key, id],
@@ -389,7 +420,10 @@ impl Db {
         sphincs_signature: Option<&str>,
         provenance: Option<&bunker_common::api::ArtifactProvenance>,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::update_artifact_signing(pool, id, signature, sphincs_signature, provenance);
+        }
+        let conn = self.sqlite_conn();
         conn.execute(
             "UPDATE artifact SET signature = ?1, sphincs_signature = ?2, drv_path = ?3, store_path = ?4, system = ?5, updated_at = ?6 WHERE id = ?7",
             params![
@@ -406,7 +440,10 @@ impl Db {
     }
 
     pub fn heartbeat(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::heartbeat(pool);
+        }
+        let conn = self.sqlite_conn();
         conn.query_row("SELECT 'heartbeat'", [], |_| Ok(()))?;
         Ok(())
     }
@@ -414,7 +451,10 @@ impl Db {
     // ---- caches ------------------------------------------------------
 
     pub fn find_cache(&self, name: &str) -> Result<Option<CacheRow>> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::find_cache(pool, name);
+        }
+        let conn = self.sqlite_conn();
         let row = conn
             .query_row(
                 &format!("SELECT {CACHE_COLS} FROM cache WHERE name = ?1 AND deleted_at IS NULL"),
@@ -435,7 +475,10 @@ impl Db {
         upstream: &[String],
         public_key: Option<&str>,
     ) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::insert_cache(pool, name, keypair, is_public, store_dir, priority, upstream, public_key);
+        }
+        let conn = self.sqlite_conn();
         let n = conn.execute(
             "INSERT INTO cache (name, keypair, is_public, store_dir, priority, upstream_cache_key_names, created_at, public_key)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(name) DO NOTHING",
@@ -464,7 +507,10 @@ impl Db {
         retention: Option<Option<i64>>,
         artifact_retention: Option<(Option<Option<i64>>, Option<Option<i64>>)>,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::update_cache_config(pool, id, keypair, is_public, store_dir, priority, upstream, retention, artifact_retention);
+        }
+        let conn = self.sqlite_conn();
         if let Some(v) = keypair {
             // A re-key through the config API is a DB-custody write;
             // any recorded file-custody public key no longer matches.
@@ -521,7 +567,10 @@ impl Db {
     }
 
     pub fn soft_delete_cache(&self, name: &str) -> Result<usize> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::soft_delete_cache(pool, name);
+        }
+        let conn = self.sqlite_conn();
         let n = conn.execute(
             "UPDATE cache SET deleted_at = ?1 WHERE name = ?2 AND deleted_at IS NULL",
             params![now_secs(), name],
@@ -533,7 +582,10 @@ impl Db {
     /// number of cache rows deleted. Storage objects of artifacts
     /// are reaped by the caller beforehand.
     pub fn hard_delete_cache(&self, name: &str) -> Result<usize> {
-        let mut conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::hard_delete_cache(pool, name);
+        }
+        let mut conn = self.sqlite_conn();
         let tx = conn.transaction()?;
         let cache_id: Option<i64> = tx
             .query_row(
@@ -572,7 +624,10 @@ impl Db {
     }
 
     pub fn all_caches(&self) -> Result<Vec<CacheRow>> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::all_caches(pool);
+        }
+        let conn = self.sqlite_conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {CACHE_COLS} FROM cache WHERE deleted_at IS NULL"
         ))?;
@@ -585,7 +640,10 @@ impl Db {
     // ---- nars & chunks -------------------------------------------------
 
     pub fn find_and_lock_nar(&self, nar_hash: &str) -> Result<Option<NarRow>> {
-        let mut conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::find_and_lock_nar(pool, nar_hash);
+        }
+        let mut conn = self.sqlite_conn();
         let tx = conn.transaction()?;
         let row = tx
             .query_row(
@@ -608,7 +666,10 @@ impl Db {
     }
 
     pub fn unlock_nar(&self, id: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::unlock_nar(pool, id);
+        }
+        let conn = self.sqlite_conn();
         conn.execute(
             "UPDATE nar SET holders_count = holders_count - 1 WHERE id = ?1",
             params![id],
@@ -623,7 +684,10 @@ impl Db {
         compression: &str,
         state: &str,
     ) -> Result<i64> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::create_nar(pool, nar_hash, nar_size, compression, state);
+        }
+        let conn = self.sqlite_conn();
         conn.execute(
             "INSERT INTO nar (state, nar_hash, nar_size, compression, num_chunks, completeness_hint, holders_count, created_at)
              VALUES (?1, ?2, ?3, ?4, 0, 0, 1, ?5)",
@@ -633,7 +697,10 @@ impl Db {
     }
 
     pub fn set_nar_valid(&self, id: i64, num_chunks: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::set_nar_valid(pool, id, num_chunks);
+        }
+        let conn = self.sqlite_conn();
         conn.execute(
             "UPDATE nar SET state = 'V', num_chunks = ?1, completeness_hint = 1 WHERE id = ?2",
             params![num_chunks, id],
@@ -642,7 +709,10 @@ impl Db {
     }
 
     pub fn set_nar_completeness_hint(&self, id: i64, hint: bool) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::set_nar_completeness_hint(pool, id, hint);
+        }
+        let conn = self.sqlite_conn();
         conn.execute(
             "UPDATE nar SET completeness_hint = ?1 WHERE id = ?2",
             params![hint as i64, id],
@@ -658,7 +728,10 @@ impl Db {
         chunk_hash: &str,
         compression: &str,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::insert_chunkref(pool, nar_id, seq, chunk_id, chunk_hash, compression);
+        }
+        let conn = self.sqlite_conn();
         conn.execute(
             "INSERT INTO chunkref (nar_id, seq, chunk_id, chunk_hash, compression) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![nar_id, seq, chunk_id, chunk_hash, compression],
@@ -667,7 +740,10 @@ impl Db {
     }
 
     pub fn chunkrefs_missing_chunk(&self, nar_id: i64) -> Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::chunkrefs_missing_chunk(pool, nar_id);
+        }
+        let conn = self.sqlite_conn();
         let n: i64 = conn.query_row(
             "SELECT COUNT(*) FROM chunkref WHERE nar_id = ?1 AND chunk_id IS NULL",
             params![nar_id],
@@ -681,7 +757,10 @@ impl Db {
         chunk_hash: &str,
         compression: &str,
     ) -> Result<Option<ChunkRow>> {
-        let mut conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::find_and_lock_chunk(pool, chunk_hash, compression);
+        }
+        let mut conn = self.sqlite_conn();
         let tx = conn.transaction()?;
         let row = tx
             .query_row(
@@ -711,7 +790,10 @@ impl Db {
         remote_file: &str,
         remote_file_id: &str,
     ) -> Result<i64> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::create_chunk_pending(pool, chunk_hash, chunk_size, compression, remote_file, remote_file_id);
+        }
+        let conn = self.sqlite_conn();
         conn.execute(
             "INSERT INTO chunk (state, chunk_hash, chunk_size, compression, remote_file, remote_file_id, holders_count, created_at)
              VALUES ('P', ?1, ?2, ?3, ?4, ?5, 1, ?6)",
@@ -721,7 +803,10 @@ impl Db {
     }
 
     pub fn set_chunk_valid(&self, id: i64, file_hash: &str, file_size: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::set_chunk_valid(pool, id, file_hash, file_size);
+        }
+        let conn = self.sqlite_conn();
         conn.execute(
             "UPDATE chunk SET state = 'V', file_hash = ?1, file_size = ?2 WHERE id = ?3",
             params![file_hash, file_size, id],
@@ -740,7 +825,10 @@ impl Db {
     }
 
     pub fn delete_chunk_row(&self, id: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::delete_chunk_row(pool, id);
+        }
+        let conn = self.sqlite_conn();
         conn.execute("DELETE FROM chunk WHERE id = ?1", params![id])?;
         Ok(())
     }
@@ -761,7 +849,10 @@ impl Db {
         ca: Option<&str>,
         created_by: Option<&str>,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::upsert_object(pool, cache_id, nar_id, store_path_hash, store_path, references, system, deriver, sigs, ca, created_by);
+        }
+        let conn = self.sqlite_conn();
         conn.execute(
             "INSERT INTO object (cache_id, nar_id, store_path_hash, store_path, refs, system, deriver, sigs, ca, created_at, created_by)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -792,7 +883,10 @@ impl Db {
         store_path_hash: &str,
         include_chunks: bool,
     ) -> Result<Option<(CacheRow, NarRow, ObjectRow, Vec<ChunkRefRow>)>> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::find_object(pool, cache_name, store_path_hash, include_chunks);
+        }
+        let conn = self.sqlite_conn();
         let found = conn
             .query_row(
                 "SELECT o.id, o.cache_id, o.nar_id, o.store_path_hash, o.store_path, o.refs, o.system, o.deriver, o.sigs, o.ca, o.created_at, o.last_accessed_at, o.created_by
@@ -871,7 +965,10 @@ impl Db {
     }
 
     pub fn bump_object_last_accessed(&self, object_id: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::bump_object_last_accessed(pool, object_id);
+        }
+        let conn = self.sqlite_conn();
         conn.execute(
             "UPDATE object SET last_accessed_at = ?1 WHERE id = ?2",
             params![now_secs(), object_id],
@@ -884,7 +981,10 @@ impl Db {
         cache_name: &str,
         hashes: &[String],
     ) -> Result<HashSet<String>> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::complete_object_hashes(pool, cache_name, hashes);
+        }
+        let conn = self.sqlite_conn();
         let mut found = HashSet::new();
         let mut stmt = conn.prepare(
             "SELECT o.store_path_hash FROM object o JOIN cache c ON c.id = o.cache_id JOIN nar n ON n.id = o.nar_id
@@ -913,7 +1013,10 @@ impl Db {
         expected_sha256: Option<&[u8]>,
         expected_size: Option<i64>,
     ) -> Result<i64> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::insert_artifact_upload(pool, cache_id, name, version, filename, expected_sha256, expected_size);
+        }
+        let conn = self.sqlite_conn();
         let now = now_secs();
         conn.execute(
             "INSERT INTO artifact_upload (cache_id, name, version, filename, expected_sha256, expected_size, state, created_at, expires_at)
@@ -924,7 +1027,10 @@ impl Db {
     }
 
     pub fn set_artifact_upload_state(&self, id: i64, state: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::set_artifact_upload_state(pool, id, state);
+        }
+        let conn = self.sqlite_conn();
         conn.execute(
             "UPDATE artifact_upload SET state = ?1 WHERE id = ?2",
             params![state, id],
@@ -939,7 +1045,10 @@ impl Db {
         version: &str,
         filename: &str,
     ) -> Result<Option<ArtifactRow>> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::find_artifact(pool, cache_id, name, version, filename);
+        }
+        let conn = self.sqlite_conn();
         let row = conn
             .query_row(
                 &format!("SELECT {ARTIFACT_COLS} FROM artifact WHERE cache_id = ?1 AND name = ?2 AND version = ?3 AND filename = ?4"),
@@ -955,7 +1064,10 @@ impl Db {
         cache_id: i64,
         sha256: &[u8],
     ) -> Result<Option<ArtifactRow>> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::find_artifact_by_digest(pool, cache_id, sha256);
+        }
+        let conn = self.sqlite_conn();
         let row = conn
             .query_row(
                 &format!("SELECT {ARTIFACT_COLS} FROM artifact WHERE cache_id = ?1 AND sha256 = ?2 LIMIT 1"),
@@ -979,7 +1091,10 @@ impl Db {
         sphincs_signature: Option<&str>,
         provenance: Option<&bunker_common::api::ArtifactProvenance>,
     ) -> Result<i64> {
-        let mut conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::insert_artifact_and_latest(pool, cache_id, name, version, filename, size, sha256, content_type, signature, sphincs_signature, provenance);
+        }
+        let mut conn = self.sqlite_conn();
         let tx = conn.transaction()?;
         let now = now_secs();
         tx.execute(
@@ -1001,7 +1116,10 @@ impl Db {
     }
 
     pub fn get_latest_artifact(&self, cache_id: i64, name: &str) -> Result<Option<ArtifactRow>> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::get_latest_artifact(pool, cache_id, name);
+        }
+        let conn = self.sqlite_conn();
         let row = conn
             .query_row(
                 "SELECT a.id, a.cache_id, a.name, a.version, a.filename, a.size, a.sha256, a.content_type, a.created_at, a.updated_at, a.signature, a.sphincs_signature, a.drv_path, a.store_path, a.system, a.pinned
@@ -1014,7 +1132,10 @@ impl Db {
     }
 
     pub fn latest_pointer(&self, cache_id: i64, name: &str) -> Result<Option<i64>> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::latest_pointer(pool, cache_id, name);
+        }
+        let conn = self.sqlite_conn();
         let id = conn
             .query_row(
                 "SELECT latest_artifact_id FROM artifact_latest WHERE cache_id = ?1 AND name = ?2",
@@ -1027,7 +1148,10 @@ impl Db {
 
     /// Sets an artifact's retention pin (follow-ons A3).
     pub fn set_artifact_pinned(&self, id: i64, pinned: bool) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::set_artifact_pinned(pool, id, pinned);
+        }
+        let conn = self.sqlite_conn();
         conn.execute(
             "UPDATE artifact SET pinned = ?1 WHERE id = ?2",
             params![pinned as i64, id],
@@ -1045,7 +1169,10 @@ impl Db {
         limit: u64,
         offset: u64,
     ) -> Result<(Vec<ArtifactRow>, u64)> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::list_artifacts_page(pool, cache_id, name, limit, offset);
+        }
+        let conn = self.sqlite_conn();
         let total: i64 = conn.query_row(
             "SELECT COUNT(*) FROM artifact WHERE cache_id = ?1 AND name = ?2",
             params![cache_id, name],
@@ -1063,7 +1190,10 @@ impl Db {
     /// Every artifact row of a cache (retention planning reads the
     /// whole set; ranking is per name over recording order).
     pub fn all_artifacts_of_cache(&self, cache_id: i64) -> Result<Vec<ArtifactRow>> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::all_artifacts_of_cache(pool, cache_id);
+        }
+        let conn = self.sqlite_conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {ARTIFACT_COLS} FROM artifact WHERE cache_id = ?1 ORDER BY id"
         ))?;
@@ -1075,7 +1205,10 @@ impl Db {
 
     /// The artifact ids the cache's `latest` pointers name, per name.
     pub fn latest_artifact_ids(&self, cache_id: i64) -> Result<Vec<(String, i64)>> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::latest_artifact_ids(pool, cache_id);
+        }
+        let conn = self.sqlite_conn();
         let mut stmt = conn.prepare(
             "SELECT name, latest_artifact_id FROM artifact_latest WHERE cache_id = ?1",
         )?;
@@ -1094,7 +1227,10 @@ impl Db {
         &self,
         cache_id: i64,
     ) -> Result<Vec<(String, u64, u64, u64, Option<String>)>> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::artifact_name_summaries(pool, cache_id);
+        }
+        let conn = self.sqlite_conn();
         let mut stmt = conn.prepare(
             "SELECT a.name,
                     COUNT(DISTINCT a.version),
@@ -1124,7 +1260,10 @@ impl Db {
     /// transaction. Returns the number of remaining artifacts in the
     /// cache with the same digest (excluding the deleted row).
     pub fn delete_artifact_settle_latest(&self, artifact: &ArtifactRow) -> Result<i64> {
-        let mut conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::delete_artifact_settle_latest(pool, artifact);
+        }
+        let mut conn = self.sqlite_conn();
         let tx = conn.transaction()?;
         if let Some(pointer) = tx
             .query_row(
@@ -1169,7 +1308,10 @@ impl Db {
     }
 
     pub fn cache_digests(&self, cache_id: i64) -> Result<Vec<Vec<u8>>> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::cache_digests(pool, cache_id);
+        }
+        let conn = self.sqlite_conn();
         let mut stmt = conn.prepare("SELECT DISTINCT sha256 FROM artifact WHERE cache_id = ?1")?;
         let rows = stmt
             .query_map(params![cache_id], |r| r.get::<_, Vec<u8>>(0))?
@@ -1178,7 +1320,10 @@ impl Db {
     }
 
     pub fn cache_upload_ids(&self, cache_id: i64) -> Result<Vec<i64>> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::cache_upload_ids(pool, cache_id);
+        }
+        let conn = self.sqlite_conn();
         let mut stmt = conn.prepare("SELECT id FROM artifact_upload WHERE cache_id = ?1")?;
         let rows = stmt
             .query_map(params![cache_id], |r| r.get::<_, i64>(0))?
@@ -1191,7 +1336,10 @@ impl Db {
     /// Deletes expired objects of a cache; returns how many were
     /// deleted. Their NARs lose a holder.
     pub fn delete_expired_objects(&self, cache_id: i64, cutoff: i64) -> Result<usize> {
-        let mut conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::delete_expired_objects(pool, cache_id, cutoff);
+        }
+        let mut conn = self.sqlite_conn();
         let tx = conn.transaction()?;
         let mut stmt = tx.prepare(
             "SELECT id, nar_id FROM object WHERE cache_id = ?1 AND created_at < ?2 AND (last_accessed_at IS NULL OR last_accessed_at < ?2)",
@@ -1217,7 +1365,10 @@ impl Db {
     /// Deletes valid NARs with no holders and no referencing object;
     /// their chunk references release their chunks.
     pub fn reap_orphan_nars(&self) -> Result<usize> {
-        let mut conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::reap_orphan_nars(pool);
+        }
+        let mut conn = self.sqlite_conn();
         let tx = conn.transaction()?;
         let mut stmt = tx.prepare(
             "SELECT id FROM nar WHERE state = 'V' AND holders_count <= 0 AND id NOT IN (SELECT nar_id FROM object)",
@@ -1240,7 +1391,10 @@ impl Db {
     }
 
     pub fn reap_orphan_chunks(&self, limit: i64) -> Result<Vec<ChunkRow>> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::reap_orphan_chunks(pool, limit);
+        }
+        let conn = self.sqlite_conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {CHUNK_COLS} FROM chunk WHERE state = 'V' AND holders_count <= 0
              AND id NOT IN (SELECT chunk_id FROM chunkref WHERE chunk_id IS NOT NULL) LIMIT ?1"
@@ -1252,7 +1406,10 @@ impl Db {
     }
 
     pub fn expired_artifact_uploads(&self, limit: i64) -> Result<Vec<ArtifactUploadRow>> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::expired_artifact_uploads(pool, limit);
+        }
+        let conn = self.sqlite_conn();
         let mut stmt = conn.prepare(
             "SELECT id, cache_id, name, version, filename, expected_sha256, expected_size, state, created_at, expires_at
              FROM artifact_upload WHERE expires_at < ?1 LIMIT ?2",
@@ -1277,7 +1434,10 @@ impl Db {
     }
 
     pub fn delete_artifact_upload(&self, id: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        if let Backend::Pg(pool) = &self.backend {
+            return pg::delete_artifact_upload(pool, id);
+        }
+        let conn = self.sqlite_conn();
         conn.execute("DELETE FROM artifact_upload WHERE id = ?1", params![id])?;
         Ok(())
     }
@@ -1344,7 +1504,7 @@ mod tests {
                VALUES (1, 'app', '1.0.0', 'app.tar', 3, X'010203', 'application/x-tar', 1, 1);",
         )
         .unwrap();
-        let db = Db { conn: Mutex::new(conn) };
+        let db = Db { backend: Backend::Sqlite(Mutex::new(conn)) };
         db.migrate().unwrap();
         db.migrate().unwrap(); // idempotent
         let cache = db.find_cache("oldcache").unwrap().expect("old cache row intact");
@@ -1359,5 +1519,212 @@ mod tests {
         assert_eq!(cache.artifact_retention_keep_last, None);
         assert_eq!(cache.artifact_retention_max_age_seconds, None);
         db.heartbeat().unwrap();
+    }
+
+    // ---- PostgreSQL arm -------------------------------------------------
+    // These run only when BUNKER_PG_TEST_URL names a scratch
+    // database (the Lane D gate script creates one); otherwise
+    // they pass trivially so the sqlite suite stays hermetic.
+    // PG_LOCK serializes them against the shared scratch DB.
+
+    static PG_LOCK: Mutex<()> = Mutex::new(());
+
+    fn pg_url() -> Option<String> {
+        std::env::var("BUNKER_PG_TEST_URL").ok().filter(|u| !u.is_empty())
+    }
+
+    fn pg_reset(url: &str) {
+        let pool = pg::open_pool(url).unwrap();
+        let mut client = pool.get().unwrap();
+        client
+            .batch_execute(
+                "DROP TABLE IF EXISTS cache, nar, chunk, chunkref, object, artifact, artifact_latest, artifact_upload CASCADE",
+            )
+            .unwrap();
+    }
+
+    /// Item 4's property, PG arm: a pre-port database (old shape,
+    /// no new columns) migrates in place — old rows intact, new
+    /// columns present, second migrate a no-op.
+    #[test]
+    fn pg_column_add_migration_round_trip_preserves_old_rows() {
+        let Some(url) = pg_url() else { return };
+        let _guard = PG_LOCK.lock().unwrap();
+        pg_reset(&url);
+        let pool = pg::open_pool(&url).unwrap();
+        let mut client = pool.get().unwrap();
+        client
+            .batch_execute(
+                "CREATE TABLE cache (
+                   id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                   keypair TEXT NOT NULL, is_public BOOLEAN NOT NULL, store_dir TEXT NOT NULL,
+                   priority INTEGER NOT NULL, upstream_cache_key_names TEXT NOT NULL,
+                   created_at BIGINT NOT NULL, deleted_at BIGINT, retention_period BIGINT);
+                 CREATE TABLE artifact (
+                   id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, cache_id BIGINT NOT NULL,
+                   name TEXT NOT NULL, version TEXT NOT NULL, filename TEXT NOT NULL,
+                   size BIGINT NOT NULL, sha256 BYTEA NOT NULL, content_type TEXT NOT NULL,
+                   created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL,
+                   UNIQUE (cache_id, name, version, filename));
+                 INSERT INTO cache (name, keypair, is_public, store_dir, priority, upstream_cache_key_names, created_at)
+                   VALUES ('oldcache', 'oldcache:AAAA', TRUE, '/nix/store', 40, '[]', 1);
+                 INSERT INTO artifact (cache_id, name, version, filename, size, sha256, content_type, created_at, updated_at)
+                   VALUES (1, 'app', '1.0.0', 'app.tar', 3, '\\x010203', 'application/x-tar', 1, 1);",
+            )
+            .unwrap();
+        drop(client);
+        let db = Db::open(&url).unwrap();
+        db.migrate().unwrap();
+        db.migrate().unwrap(); // idempotent
+        let cache = db.find_cache("oldcache").unwrap().expect("old cache row intact");
+        assert_eq!(cache.keypair, "oldcache:AAAA");
+        assert_eq!(cache.public_key, None);
+        let artifact = db.find_artifact(1, "app", "1.0.0", "app.tar").unwrap().expect("old artifact row intact");
+        assert_eq!(artifact.signature, None);
+        assert_eq!(artifact.size, 3);
+        assert_eq!(artifact.sha256, vec![1, 2, 3]);
+        db.heartbeat().unwrap();
+    }
+
+    /// Full-surface round trip against PG: cache, nar/chunk
+    /// lifecycle, object upsert/find, artifacts, custody, GC arms.
+    #[test]
+    fn pg_surface_round_trip() {
+        let Some(url) = pg_url() else { return };
+        let _guard = PG_LOCK.lock().unwrap();
+        pg_reset(&url);
+        let db = Db::open(&url).unwrap();
+        db.migrate().unwrap();
+        assert!(db.insert_cache("c1", "c1:AAAA", true, "/nix/store", 40, &[], None).unwrap());
+        assert!(!db.insert_cache("c1", "c1:AAAA", true, "/nix/store", 40, &[], None).unwrap());
+        let cache = db.find_cache("c1").unwrap().unwrap();
+        let nar_id = db.create_nar("hash1", 100, "zstd", "P").unwrap();
+        let chunk_id = db.create_chunk_pending("chash1", 50, "zstd", "", "").unwrap();
+        db.insert_chunkref(nar_id, 0, None, "chash1", "zstd").unwrap();
+        assert!(db.chunkrefs_missing_chunk(nar_id).unwrap());
+        db.set_chunk_valid(chunk_id, "fhash", 50).unwrap();
+        assert!(!db.chunkrefs_missing_chunk(nar_id).unwrap());
+        db.set_nar_valid(nar_id, 1).unwrap();
+        let locked = db.find_and_lock_nar("hash1").unwrap().unwrap();
+        assert_eq!(locked.holders_count, 2);
+        db.unlock_nar(nar_id).unwrap();
+        let locked_chunk = db.find_and_lock_chunk("chash1", "zstd").unwrap().unwrap();
+        assert_eq!(locked_chunk.holders_count, 2);
+        db.upsert_object(cache.id, nar_id, "sph1", "/nix/store/abc-pkg", &["r1".to_string()], Some("x86_64-linux"), None, &["sig".to_string()], None, Some("tester")).unwrap();
+        db.upsert_object(cache.id, nar_id, "sph1", "/nix/store/abc-pkg", &["r1".to_string()], Some("x86_64-linux"), None, &["sig".to_string()], None, Some("tester")).unwrap();
+        let (c, n, o, refs) = db.find_object("c1", "sph1", true).unwrap().unwrap();
+        assert_eq!(c.name, "c1");
+        assert_eq!(n.id, nar_id);
+        assert_eq!(o.store_path, "/nix/store/abc-pkg");
+        assert_eq!(refs.len(), 1);
+        assert!(refs[0].chunk.is_some());
+        let complete = db.complete_object_hashes("c1", &["sph1".to_string(), "nope".to_string()]).unwrap();
+        assert!(complete.contains("sph1") && !complete.contains("nope"));
+        let up = db.insert_artifact_upload(cache.id, "app", "1.0.0", "app.tar", Some(&[9u8; 32]), Some(3)).unwrap();
+        db.set_artifact_upload_state(up, "done").unwrap();
+        let art = db.insert_artifact_and_latest(cache.id, "app", "1.0.0", "app.tar", 3, &[1, 2, 3], "application/x-tar", Some("sig"), None, None).unwrap();
+        let got = db.get_latest_artifact(cache.id, "app").unwrap().unwrap();
+        assert_eq!(got.id, art);
+        assert_eq!(got.sha256, vec![1, 2, 3]);
+        assert_eq!(db.latest_pointer(cache.id, "app").unwrap(), Some(art));
+        assert_eq!(db.find_artifact_by_digest(cache.id, &[1, 2, 3]).unwrap().unwrap().id, art);
+        assert_eq!(db.cache_digests(cache.id).unwrap(), vec![vec![1u8, 2, 3]]);
+        assert_eq!(db.cache_upload_ids(cache.id).unwrap(), vec![up]);
+        let remaining = db.delete_artifact_settle_latest(&got).unwrap();
+        assert_eq!(remaining, 0);
+        assert!(db.get_latest_artifact(cache.id, "app").unwrap().is_none());
+        db.set_cache_file_custody(cache.id, "c1:BBBB").unwrap();
+        let cache2 = db.find_cache("c1").unwrap().unwrap();
+        assert_eq!(cache2.keypair, "");
+        assert_eq!(cache2.public_key.as_deref(), Some("c1:BBBB"));
+        assert_eq!(db.delete_expired_objects(cache.id, i64::MAX).unwrap(), 1);
+        assert_eq!(db.reap_orphan_nars().unwrap(), 1);
+        // The chunk still holds the find_and_lock reference, so it
+        // is not an orphan yet.
+        assert!(db.reap_orphan_chunks(10).unwrap().is_empty());
+        db.delete_chunk_row(chunk_id).unwrap();
+        assert_eq!(db.soft_delete_cache("c1").unwrap(), 1);
+        assert!(db.find_cache("c1").unwrap().is_none());
+        assert_eq!(db.list_caches_all().unwrap().len(), 1);
+        assert_eq!(db.hard_delete_cache("c1").unwrap(), 0); // soft-deleted: not visible
+    }
+
+    /// Lane E's five Db methods, PG arm (merge remainder): pin,
+    /// listing page, whole-cache read, latest ids, name summaries
+    /// -- plus the `pinned` read on the latest-artifact path and
+    /// the artifact-retention arm of `update_cache_config`.
+    #[test]
+    fn pg_lane_e_methods_round_trip() {
+        let Some(url) = pg_url() else { return };
+        let _guard = PG_LOCK.lock().unwrap();
+        pg_reset(&url);
+        let db = Db::open(&url).unwrap();
+        db.migrate().unwrap();
+        assert!(db.insert_cache("ce", "ce:AAAA", true, "/nix/store", 40, &[], None).unwrap());
+        let cache = db.find_cache("ce").unwrap().unwrap();
+        db.update_cache_config(cache.id, None, None, None, None, None, None, Some((Some(Some(5)), Some(Some(3600))))).unwrap();
+        let cache = db.find_cache("ce").unwrap().unwrap();
+        assert_eq!(cache.artifact_retention_keep_last, Some(5));
+        assert_eq!(cache.artifact_retention_max_age_seconds, Some(3600));
+        let a1 = db.insert_artifact_and_latest(cache.id, "app", "1.0.0", "app.tar", 3, &[1, 2, 3], "application/x-tar", Some("sig"), None, None).unwrap();
+        let a2 = db.insert_artifact_and_latest(cache.id, "app", "2.0.0", "app.tar", 5, &[4, 5, 6], "application/x-tar", Some("sig"), None, None).unwrap();
+        let b1 = db.insert_artifact_and_latest(cache.id, "tool", "0.1.0", "tool.tar", 7, &[7, 8, 9], "application/x-tar", None, None, None).unwrap();
+        db.set_artifact_pinned(a2, true).unwrap();
+        let latest = db.get_latest_artifact(cache.id, "app").unwrap().unwrap();
+        assert_eq!(latest.id, a2);
+        assert!(latest.pinned);
+        let (page, total) = db.list_artifacts_page(cache.id, "app", 1, 0).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].id, a2);
+        assert!(page[0].pinned);
+        let (page2, _) = db.list_artifacts_page(cache.id, "app", 1, 1).unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].id, a1);
+        assert!(!page2[0].pinned);
+        db.set_artifact_pinned(a2, false).unwrap();
+        assert!(!db.get_latest_artifact(cache.id, "app").unwrap().unwrap().pinned);
+        let all = db.all_artifacts_of_cache(cache.id).unwrap();
+        assert_eq!(all.iter().map(|a| a.id).collect::<Vec<_>>(), vec![a1, a2, b1]);
+        let mut latest_ids = db.latest_artifact_ids(cache.id).unwrap();
+        latest_ids.sort();
+        assert_eq!(latest_ids, vec![("app".to_string(), a2), ("tool".to_string(), b1)]);
+        let summaries = db.artifact_name_summaries(cache.id).unwrap();
+        assert_eq!(summaries, vec![
+            ("app".to_string(), 2u64, 2u64, 8u64, Some("2.0.0".to_string())),
+            ("tool".to_string(), 1u64, 1u64, 7u64, Some("0.1.0".to_string())),
+        ]);
+    }
+
+    /// The find_and_lock_* concurrency proof: 16 threads race to
+    /// lock the same valid NAR through the pool. With the
+    /// SELECT … FOR UPDATE transaction each locker must observe
+    /// a distinct serialized holders_count (2..=17 on top of the
+    /// creator's 1); a non-locking implementation returns
+    /// duplicates or errors.
+    #[test]
+    fn pg_find_and_lock_nar_concurrent() {
+        let Some(url) = pg_url() else { return };
+        let _guard = PG_LOCK.lock().unwrap();
+        pg_reset(&url);
+        let db = std::sync::Arc::new(Db::open(&url).unwrap());
+        db.migrate().unwrap();
+        let nar_id = db.create_nar("conc", 10, "zstd", "P").unwrap();
+        db.set_nar_valid(nar_id, 0).unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let db = db.clone();
+            handles.push(std::thread::spawn(move || {
+                db.find_and_lock_nar("conc").unwrap().map(|r| r.holders_count)
+            }));
+        }
+        let mut counts: Vec<i64> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().expect("nar lockable"))
+            .collect();
+        counts.sort_unstable();
+        assert_eq!(counts, (2..=17).collect::<Vec<_>>());
+        let row = db.find_and_lock_nar("conc").unwrap().unwrap();
+        assert_eq!(row.holders_count, 18);
     }
 }
