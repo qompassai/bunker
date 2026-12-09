@@ -312,3 +312,84 @@ pub struct ArtifactPinRequest {
     /// Whether the artifact is pinned against retention pruning.
     pub pinned: bool,
 }
+
+/// A request to run artifact retention for one cache (the prune
+/// endpoint). `dry_run` is tri-state on the wire: an absent field
+/// and an explicit `true` are both a dry run — nothing is deleted;
+/// only an explicit `false` executes the prune. The default is
+/// the safe direction by construction, and every consumer of this
+/// type resolves it through [`ArtifactPruneRequest::dry_run`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactPruneRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+}
+
+impl ArtifactPruneRequest {
+    /// Whether this request is a dry run. Absence of the field
+    /// means dry-run; execution requires an explicit `false`.
+    pub fn dry_run(&self) -> bool {
+        self.dry_run.unwrap_or(true)
+    }
+}
+
+/// One artifact a cache's retention policy makes eligible for
+/// pruning, with the reasons the policy condemned it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactPruneCandidate {
+    pub name: String,
+    pub version: String,
+    pub filename: String,
+    /// Hex-encoded SHA-256 digest of the artifact's contents.
+    pub sha256: String,
+    pub size: u64,
+    /// When the artifact was recorded, as an RFC 3339 UTC timestamp.
+    pub created_at: String,
+    /// One reason per configured policy dimension that says prune
+    /// (eligibility is conjunctive, so an eligible artifact
+    /// carries every configured dimension's reason).
+    pub reasons: Vec<String>,
+}
+
+/// The report of one retention run over one cache: the policy in
+/// force, the mode, exactly the artifacts the policy selected,
+/// and — in an executed run — how many were pruned. This is the
+/// shape `bunkeradm artifact-retention` prints as text and the
+/// prune endpoint serves as JSON; both come from the one
+/// retention plan in the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactPruneResponse {
+    pub cache: CacheName,
+    /// True when the run deleted nothing by design.
+    pub dry_run: bool,
+    /// The keep-last dimension in force, when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_last: Option<u32>,
+    /// The max-age dimension in force (seconds), when configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_seconds: Option<u64>,
+    /// Exactly the artifacts the policy selected, in ascending
+    /// recording order.
+    pub candidates: Vec<ArtifactPruneCandidate>,
+    /// Artifacts pruned by this run (always 0 in a dry run).
+    pub pruned: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_request_defaults_to_dry_run() {
+        // Adversarial: a body with no dry_run field at all must
+        // resolve to dry-run — execution requires naming `false`.
+        let absent: ArtifactPruneRequest = serde_json::from_str("{}").unwrap();
+        assert!(absent.dry_run());
+        let explicit_true: ArtifactPruneRequest =
+            serde_json::from_str("{\"dry_run\":true}").unwrap();
+        assert!(explicit_true.dry_run());
+        let explicit_false: ArtifactPruneRequest =
+            serde_json::from_str("{\"dry_run\":false}").unwrap();
+        assert!(!explicit_false.dry_run());
+    }
+}

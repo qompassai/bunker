@@ -1080,6 +1080,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             delete(crate::artifacts::delete_artifact)
                 .patch(crate::artifacts::set_artifact_pinned),
         )
+        .route(
+            "/_api/v1/artifacts/:cache/retention/prune",
+            post(crate::artifacts::prune_artifacts),
+        )
         .route("/_api/v1/get-missing-paths", post(get_missing_paths))
         .route("/_api/v1/upload-path", put(upload_path))
         .route(

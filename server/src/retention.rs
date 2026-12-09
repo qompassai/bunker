@@ -40,6 +40,9 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, Result};
 
+use bunker_common::api::{ArtifactPruneCandidate, ArtifactPruneResponse};
+use bunker_common::names::CacheName;
+
 use crate::artifacts::delete_artifact_record;
 use crate::config::{ArtifactsConfig, Config};
 use crate::db::{now_secs, CacheRow, Db, ArtifactRow};
@@ -97,13 +100,25 @@ pub fn resolve_policy(cache: &CacheRow, defaults: &ArtifactsConfig) -> ArtifactR
     }
 }
 
-/// Selects the artifacts a policy makes eligible for pruning.
+/// One eligible artifact's selection, with the reasons the
+/// policy condemned it: one per configured dimension, in
+/// dimension order (keep-last, then max-age).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EligibleArtifact {
+    /// The eligible artifact's id.
+    pub id: i64,
+    /// Why the policy selected it.
+    pub reasons: Vec<String>,
+}
+
+/// Selects the artifacts a policy makes eligible for pruning,
+/// with each configured dimension's reason.
 ///
 /// Pure: the caller supplies the cache's recorded artifacts, the
 /// ids its `latest` pointers name, the resolved policy and the
 /// current time (milliseconds since the epoch — this tree's
-/// stored-timestamp unit), and gets back the eligible artifact
-/// ids in ascending order. Eligibility is decided per artifact
+/// stored-timestamp unit), and gets back the eligible artifacts
+/// in ascending id order. Eligibility is decided per artifact
 /// name:
 ///
 /// - the version rank is by recording order (highest artifact id
@@ -113,12 +128,12 @@ pub fn resolve_policy(cache: &CacheRow, defaults: &ArtifactsConfig) -> ArtifactR
 ///   recorded before the max-age cutoff;
 /// - a pinned artifact, and the artifact a `latest` pointer
 ///   names, are never eligible.
-pub fn select_eligible(
+pub fn select_eligible_detailed(
     artifacts: &[ArtifactRow],
     latest_ids: &HashSet<i64>,
     policy: &ArtifactRetentionPolicy,
     now_ms: i64,
-) -> Vec<i64> {
+) -> Vec<EligibleArtifact> {
     if !policy.is_configured() {
         return Vec::new();
     }
@@ -144,12 +159,40 @@ pub fn select_eligible(
                 .is_none_or(|keep_last| rank > u64::from(keep_last));
             let beyond_max_age = cutoff_ms.is_none_or(|cutoff| artifact.created_at < cutoff);
             if beyond_keep_last && beyond_max_age {
-                eligible.push(artifact.id);
+                let mut reasons = Vec::new();
+                if let Some(keep_last) = policy.keep_last {
+                    reasons.push(format!(
+                        "version rank {rank} exceeds keep_last {keep_last}"
+                    ));
+                }
+                if let Some(seconds) = policy.max_age_seconds {
+                    reasons.push(format!(
+                        "recorded more than max_age_seconds {seconds} ago"
+                    ));
+                }
+                eligible.push(EligibleArtifact {
+                    id: artifact.id,
+                    reasons,
+                });
             }
         }
     }
-    eligible.sort_unstable();
+    eligible.sort_by_key(|e| e.id);
     eligible
+}
+
+/// Selects the artifacts a policy makes eligible for pruning:
+/// [`select_eligible_detailed`] with the reasons dropped.
+pub fn select_eligible(
+    artifacts: &[ArtifactRow],
+    latest_ids: &HashSet<i64>,
+    policy: &ArtifactRetentionPolicy,
+    now_ms: i64,
+) -> Vec<i64> {
+    select_eligible_detailed(artifacts, latest_ids, policy, now_ms)
+        .into_iter()
+        .map(|e| e.id)
+        .collect()
 }
 
 /// Computes the pruning plan for one cache: the recorded artifacts
@@ -161,6 +204,22 @@ pub fn plan_cache_retention(
     policy: &ArtifactRetentionPolicy,
     now_ms: i64,
 ) -> Result<Vec<ArtifactRow>> {
+    Ok(plan_cache_retention_detailed(db, cache, policy, now_ms)?
+        .into_iter()
+        .map(|(row, _reasons)| row)
+        .collect())
+}
+
+/// Computes the detailed pruning plan for one cache: the
+/// recorded artifacts its resolved policy makes eligible, each
+/// with the policy's reasons, in ascending id order. Reads
+/// only; deletes nothing.
+pub fn plan_cache_retention_detailed(
+    db: &Db,
+    cache: &CacheRow,
+    policy: &ArtifactRetentionPolicy,
+    now_ms: i64,
+) -> Result<Vec<(ArtifactRow, Vec<String>)>> {
     if !policy.is_configured() {
         return Ok(Vec::new());
     }
@@ -170,12 +229,12 @@ pub fn plan_cache_retention(
         .into_iter()
         .map(|(_, id)| id)
         .collect();
-    let eligible_ids = select_eligible(&artifacts, &latest_ids, policy, now_ms);
+    let eligible = select_eligible_detailed(&artifacts, &latest_ids, policy, now_ms);
     let mut by_id: HashMap<i64, ArtifactRow> =
         artifacts.into_iter().map(|a| (a.id, a)).collect();
-    Ok(eligible_ids
+    Ok(eligible
         .into_iter()
-        .filter_map(|id| by_id.remove(&id))
+        .filter_map(|e| by_id.remove(&e.id).map(|row| (row, e.reasons)))
         .collect())
 }
 
@@ -309,6 +368,55 @@ pub async fn run_with_config(
     Ok(out)
 }
 
+/// Runs the retention plan for one cache as the prune endpoint
+/// drives it: resolves the cache's policy against the server
+/// defaults, computes the plan, and — only when `dry_run` is
+/// false — applies it through [`apply_plan`], the same logged
+/// deletion path `bunkeradm artifact-retention --apply` and the
+/// garbage collector use (every pruned artifact is logged by
+/// name, version and filename). The returned report is the
+/// endpoint's response shape, and the same facts bunkeradm's
+/// text report prints: the policy in force, the mode, and
+/// exactly the selected artifacts with the policy's reasons.
+pub async fn prune_cache(
+    db: &Db,
+    storage: &Storage,
+    cache: &CacheRow,
+    defaults: &ArtifactsConfig,
+    dry_run: bool,
+) -> Result<ArtifactPruneResponse> {
+    let policy = resolve_policy(cache, defaults);
+    let plan = plan_cache_retention_detailed(db, cache, &policy, now_secs())?;
+    let candidates: Vec<ArtifactPruneCandidate> = plan
+        .iter()
+        .map(|(artifact, reasons)| ArtifactPruneCandidate {
+            name: artifact.name.clone(),
+            version: artifact.version.clone(),
+            filename: artifact.filename.clone(),
+            sha256: hex::encode(&artifact.sha256),
+            size: artifact.size as u64,
+            created_at: chrono::DateTime::from_timestamp_millis(artifact.created_at)
+                .map(|t| t.to_rfc3339())
+                .unwrap_or_default(),
+            reasons: reasons.clone(),
+        })
+        .collect();
+    let mut pruned = 0;
+    if !dry_run {
+        let rows: Vec<ArtifactRow> = plan.into_iter().map(|(row, _reasons)| row).collect();
+        pruned = rows.len() as u64;
+        apply_plan(db, storage, &cache.name, &rows).await;
+    }
+    Ok(ArtifactPruneResponse {
+        cache: CacheName::new(cache.name.clone())?,
+        dry_run,
+        keep_last: policy.keep_last,
+        max_age_seconds: policy.max_age_seconds,
+        candidates,
+        pruned,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,5 +518,209 @@ mod tests {
         ];
         let eligible = select_eligible(&artifacts, &HashSet::new(), &policy(Some(1), None), now_ms());
         assert_eq!(eligible, vec![1, 2]);
+    }
+
+    // ---- prune_cache (the endpoint's core) -------------------------------
+
+    use crate::config::{LocalStorageConfig, StorageConfig};
+
+    /// A scratch retention fixture: a temp-dir sqlite database and
+    /// local storage, one cache whose policy is keep_last=1 and
+    /// max_age=3600s, and four recorded versions of `widget` —
+    /// 1.0.0 and 2.0.0 recorded 100_000 s ago (old, and beyond
+    /// keep-last), 3.0.0 recorded now (young, beyond keep-last),
+    /// 4.0.0 the latest pointer's target. Sizes are distinct so
+    /// byte totals identify the set exactly.
+    struct PruneFixture {
+        dir: std::path::PathBuf,
+        db: Db,
+        storage: Storage,
+        cache: CacheRow,
+    }
+
+    async fn prune_fixture(name: &str, pin_old: bool) -> PruneFixture {
+        let dir = std::env::temp_dir().join(format!(
+            "bunker-retention-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("bunker.db");
+        let db = Db::open(db_path.to_str().unwrap()).unwrap();
+        db.migrate().unwrap();
+        db.insert_cache("prunecache", "prunecache:AAAA", false, "/nix/store", 40, &[], None)
+            .unwrap();
+        let cache = db.find_cache("prunecache").unwrap().unwrap();
+        db.update_cache_config(
+            cache.id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some((Some(Some(1)), Some(Some(3600)))),
+        )
+        .unwrap();
+        let cache = db.find_cache("prunecache").unwrap().unwrap();
+        let sizes = [10i64, 20, 30, 40];
+        let mut ids = Vec::new();
+        for (i, size) in sizes.iter().enumerate() {
+            let version = format!("{}.0.0", i + 1);
+            let sha = vec![(i + 1) as u8; 32];
+            let id = db
+                .insert_artifact_and_latest(
+                    cache.id,
+                    "widget",
+                    &version,
+                    "widget.txt",
+                    *size,
+                    &sha,
+                    "text/plain",
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            ids.push(id);
+        }
+        // Backdate the two old versions past the max-age cutoff
+        // (insert records the current time; retention is about
+        // recorded age, so the fixture sets it directly).
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        for id in &ids[..2] {
+            conn.execute(
+                "UPDATE artifact SET created_at = ?1 WHERE id = ?2",
+                rusqlite::params![now_secs() - 100_000 * 1000, id],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        if pin_old {
+            db.set_artifact_pinned(ids[1], true).unwrap();
+        }
+        let storage = Storage::new(&StorageConfig::Local(LocalStorageConfig {
+            path: dir.join("storage"),
+        }))
+        .await
+        .unwrap();
+        PruneFixture {
+            dir,
+            db,
+            storage,
+            cache,
+        }
+    }
+
+    fn recorded_totals(db: &Db, cache_id: i64) -> (usize, i64) {
+        let rows = db.all_artifacts_of_cache(cache_id).unwrap();
+        (rows.len(), rows.iter().map(|a| a.size).sum())
+    }
+
+    #[tokio::test]
+    async fn dry_run_reports_candidates_with_reasons_and_deletes_nothing() {
+        let fx = prune_fixture("dryrun", false).await;
+        let before = recorded_totals(&fx.db, fx.cache.id);
+        assert_eq!(before, (4, 100));
+        let report = prune_cache(
+            &fx.db,
+            &fx.storage,
+            &fx.cache,
+            &ArtifactsConfig::default(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(report.dry_run);
+        assert_eq!(report.pruned, 0);
+        assert_eq!(report.keep_last, Some(1));
+        assert_eq!(report.max_age_seconds, Some(3600));
+        let versions: Vec<&str> = report
+            .candidates
+            .iter()
+            .map(|c| c.version.as_str())
+            .collect();
+        assert_eq!(versions, ["1.0.0", "2.0.0"]);
+        for candidate in &report.candidates {
+            assert_eq!(
+                candidate.reasons.len(),
+                2,
+                "both configured dimensions must give a reason: {candidate:?}"
+            );
+        }
+        // The dry run changed nothing: same count, same bytes.
+        assert_eq!(recorded_totals(&fx.db, fx.cache.id), before);
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn executed_prune_removes_exactly_the_eligible_set() {
+        let fx = prune_fixture("apply", false).await;
+        let report = prune_cache(
+            &fx.db,
+            &fx.storage,
+            &fx.cache,
+            &ArtifactsConfig::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!report.dry_run);
+        assert_eq!(report.pruned, 2);
+        // 3.0.0 (young) and 4.0.0 (latest) survive: 30 + 40 bytes.
+        assert_eq!(recorded_totals(&fx.db, fx.cache.id), (2, 70));
+        for version in ["1.0.0", "2.0.0"] {
+            assert!(fx
+                .db
+                .find_artifact(fx.cache.id, "widget", version, "widget.txt")
+                .unwrap()
+                .is_none());
+        }
+        for version in ["3.0.0", "4.0.0"] {
+            assert!(fx
+                .db
+                .find_artifact(fx.cache.id, "widget", version, "widget.txt")
+                .unwrap()
+                .is_some());
+        }
+        // The latest pointer still resolves after the prune.
+        let latest = fx
+            .db
+            .get_latest_artifact(fx.cache.id, "widget")
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.version, "4.0.0");
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[tokio::test]
+    async fn pinned_artifact_past_retention_survives_an_executed_prune() {
+        // Adversarial: 2.0.0 is old and beyond keep-last — the
+        // policy condemns it on both dimensions — but it is
+        // pinned, and pinned artifacts are never pruned.
+        let fx = prune_fixture("pinned", true).await;
+        let report = prune_cache(
+            &fx.db,
+            &fx.storage,
+            &fx.cache,
+            &ArtifactsConfig::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.pruned, 1);
+        let versions: Vec<&str> = report
+            .candidates
+            .iter()
+            .map(|c| c.version.as_str())
+            .collect();
+        assert_eq!(versions, ["1.0.0"]);
+        assert!(fx
+            .db
+            .find_artifact(fx.cache.id, "widget", "2.0.0", "widget.txt")
+            .unwrap()
+            .is_some());
+        assert_eq!(recorded_totals(&fx.db, fx.cache.id), (3, 90));
+        let _ = std::fs::remove_dir_all(&fx.dir);
     }
 }

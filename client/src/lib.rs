@@ -399,6 +399,32 @@ impl ApiClient {
         Ok(res.json().await?)
     }
 
+    /// Runs artifact retention for a cache (the prune endpoint):
+    /// resolves the cache's policy server-side and reports
+    /// exactly the artifacts it selects, with the policy's
+    /// reasons. `dry_run` is tri-state, mirroring the wire type:
+    /// `None` and `Some(true)` are dry runs that delete nothing;
+    /// only `Some(false)` executes the prune.
+    pub async fn prune_artifacts(
+        &self,
+        cache: &CacheName,
+        dry_run: Option<bool>,
+    ) -> Result<ArtifactPruneResponse> {
+        let url = self.url(&format!(
+            "_api/v1/artifacts/{}/retention/prune",
+            cache.as_str()
+        ))?;
+        let res = error_for_status(
+            self.http
+                .post(url)
+                .json(&ArtifactPruneRequest { dry_run })
+                .send()
+                .await?,
+        )
+        .await?;
+        Ok(res.json().await?)
+    }
+
     pub async fn delete_artifact(
         &self,
         cache: &CacheName,

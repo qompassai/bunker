@@ -874,3 +874,42 @@ pub async fn set_artifact_pinned(
     let latest_artifact_id = state.db.latest_pointer(cache.id, &name)?;
     Ok(Json(list_entry(&artifact, latest_artifact_id)).into_response())
 }
+
+// ---- Retention prune ----------------------------------------------------------
+
+/// Runs artifact retention for one cache.
+///
+/// `POST /_api/v1/artifacts/:cache/retention/prune`
+///
+/// The HTTP face of `bunkeradm artifact-retention`: the same
+/// plan, the same policy (the cache's own dimensions over the
+/// `[artifacts]` defaults), and — in an executed run — the same
+/// logged deletion path. Authorization is the `delete`
+/// permission: the endpoint's effect is artifact deletion, and a
+/// token that can delete artifacts one by one gains no new
+/// destructive power here beyond what the policy bounds.
+///
+/// The mode is fail-safe by construction: the request body's
+/// `dry_run` field defaults to a dry run, and only an explicit
+/// `false` executes. A dry run deletes nothing and reports
+/// exactly the artifacts the policy selects, each with the
+/// policy's reasons; an executed run reports the same set and
+/// how many were pruned.
+pub async fn prune_artifacts(
+    State(state): State<Arc<AppState>>,
+    Extension(req): Extension<Arc<ReqState>>,
+    Path(cache_name): Path<CacheName>,
+    Json(payload): Json<ArtifactPruneRequest>,
+) -> Result<Response> {
+    let (cache, perm) = auth_cache(&state, &req, &cache_name)?;
+    require(&perm, perm.delete)?;
+    let report = crate::retention::prune_cache(
+        &state.db,
+        &state.storage,
+        &cache,
+        &state.config.artifacts,
+        payload.dry_run(),
+    )
+    .await?;
+    Ok(Json(report).into_response())
+}

@@ -125,7 +125,7 @@ pub fn tool_specs() -> Vec<Spec> {
         ),
         (
             "artifact_pin",
-            "Set an artifact's retention pin (A3): pinned artifacts are exempt from retention pruning; unpinning returns the artifact to the retention policy. This is the pin posture only — retention pruning itself is server-scheduled and no tool triggers it.",
+            "Set an artifact's retention pin (A3): pinned artifacts are exempt from retention pruning; unpinning returns the artifact to the retention policy. This is the pin posture only; `artifact_prune` runs the retention policy itself.",
             json!({"type": "object", "properties": {
                 "cache": cache_prop(),
                 "name": {"type": "string"},
@@ -134,6 +134,15 @@ pub fn tool_specs() -> Vec<Spec> {
                 "pinned": {"type": "boolean"}},
                 "required": ["cache", "name", "version", "file", "pinned"]}),
             (false, false, true),
+        ),
+        (
+            "artifact_prune",
+            "Run artifact retention for a cache — the server-side face of `bunkeradm artifact-retention`, over the cache's A3 policy (its own keep-last / max-age dimensions over the server defaults). Pinned artifacts and each name's `latest` target are never eligible. DRY RUN BY DEFAULT: omitting `dry_run`, or passing true, deletes nothing and reports exactly the eligible artifacts with the policy's reasons for each. Only an explicit `dry_run: false` executes the prune, through the server's logged deletion path; the report then names the same set and the pruned count.",
+            json!({"type": "object", "properties": {
+                "cache": cache_prop(),
+                "dry_run": {"type": "boolean", "default": true, "description": "Omit or pass true for a dry run (nothing is deleted). Only an explicit false executes the prune."}},
+                "required": ["cache"]}),
+            (false, true, false),
         ),
         (
             "path_push",
@@ -229,6 +238,14 @@ struct ArtifactPinArgs {
     version: String,
     file: String,
     pinned: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArtifactPruneArgs {
+    cache: String,
+    /// Tri-state on purpose: absent and `true` are both dry
+    /// runs; only an explicit `false` executes the prune.
+    dry_run: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -335,6 +352,14 @@ async fn artifact_pin(args: ArtifactPinArgs) -> Result<Value> {
     Ok(serde_json::to_value(entry)?)
 }
 
+async fn artifact_prune(args: ArtifactPruneArgs) -> Result<Value> {
+    let config = ClientConfig::load()?;
+    let cache_ref = CacheRef::from_str(&args.cache)?;
+    let (cache, client) = make_artifact_client(&config, &cache_ref).await?;
+    let report = client.prune_artifacts(&cache, args.dry_run).await?;
+    Ok(serde_json::to_value(report)?)
+}
+
 async fn path_push(args: PathPushArgs) -> Result<Value> {
     if args.paths.is_empty() {
         return Err(anyhow!("No paths specified."));
@@ -365,6 +390,7 @@ async fn dispatch(name: &str, arguments: Value) -> Result<Value> {
         "artifact_index" => artifact_index(serde_json::from_value(arguments)?).await,
         "artifact_verify" => artifact_verify(serde_json::from_value(arguments)?).await,
         "artifact_pin" => artifact_pin(serde_json::from_value(arguments)?).await,
+        "artifact_prune" => artifact_prune(serde_json::from_value(arguments)?).await,
         "path_push" => path_push(serde_json::from_value(arguments)?).await,
         _ => Err(anyhow!("unknown tool: {name}")),
     }
