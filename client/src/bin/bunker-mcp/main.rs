@@ -9,8 +9,11 @@
 //! the stdio front door: it answers every `initialize` with the
 //! designed -32022 refusal — so a legacy probe never fails the
 //! serve — and forwards only modern frames (`server/discover`,
-//! `ping`, `tools/list`, `tools/call`), which the SDK serves
-//! per-request from their `_meta` protocol fields.
+//! `tools/list`, `tools/call`), which the SDK serves per-request
+//! from their `_meta` protocol fields. A modern-era `ping` is
+//! answered by the guard itself with an empty result (the SDK
+//! has no ping handler); a non-modern `ping` forwards and meets
+//! the SDK's era refusals.
 //!
 //! Servers and tokens come from the same client configuration
 //! file the CLI uses (`bunker login` writes it); every tool
