@@ -5,6 +5,7 @@ pub mod custody;
 pub mod db;
 pub mod gc;
 pub mod oobe;
+pub mod retention;
 pub mod storage;
 
 use std::net::SocketAddr;

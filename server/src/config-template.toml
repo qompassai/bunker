@@ -71,6 +71,26 @@ interval = "12 hours"
 # larger than this are rejected while they stream. Default: 1 GiB.
 #max-size = 1073741824
 
+# Default artifact retention: keep this many newest versions of
+# each artifact name (follow-ons A3). Retention prunes older
+# versions, except the version the `latest` pointer names and
+# versions an operator has pinned.
+#
+# Zero (default) disables the keep-last dimension unless a cache
+# sets its own value. A cache's own value (set through the
+# cache-config API) overrides this default; an explicit zero there
+# disables the dimension for that cache.
+#default-keep-last = 0
+
+# Default artifact retention: prune artifacts recorded longer ago
+# than this (A3), with the same `latest` and pinned exemptions as
+# above. Both configured dimensions must agree before an artifact
+# is pruned.
+#
+# Zero (default) disables the max-age dimension unless a cache
+# sets its own value.
+#default-max-age = "0 seconds"
+
 [jwt]
 # WARNING: Changing anything in this section will break existing tokens.
 #token-bound-issuer = "some-issuer"

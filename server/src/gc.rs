@@ -81,6 +81,19 @@ pub async fn run_once(config: &Config, db: &Db, storage: &Storage) -> Result<()>
             break;
         }
     }
+
+    // Artifact retention (follow-ons A3) runs as the last step of
+    // GC: the same pass `bunkeradm artifact-retention --apply`
+    // runs on demand. Per-cache failures are logged inside the
+    // pass and do not fail GC.
+    let report = crate::retention::run_artifact_retention_gc(db, storage, &config.artifacts).await;
+    for (cache_name, labels) in &report.pruned {
+        eprintln!(
+            "GC: artifact retention pruned {} artifact(s) from cache {cache_name:?}: {}",
+            labels.len(),
+            labels.join(", ")
+        );
+    }
     Ok(())
 }
 

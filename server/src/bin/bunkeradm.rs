@@ -51,6 +51,26 @@ enum Command {
     /// Moves per-cache private keys from the database into 0600
     /// files under the configured signing.cache-keys-dir.
     MigrateCacheKeys,
+    /// Runs the artifact retention plan (follow-ons A3): names
+    /// the policy in force — the cache's own values where set,
+    /// the `[artifacts]` defaults otherwise — and exactly the
+    /// artifacts the policy makes eligible for pruning. Pinned
+    /// artifacts and the artifacts the `latest` pointers name are
+    /// never eligible.
+    ///
+    /// The default mode is a dry run: nothing is deleted. Pass
+    /// `--apply` to delete exactly the named set, through the
+    /// same deletion path the delete endpoint uses.
+    ArtifactRetention {
+        /// The cache to run retention for. Without this flag the
+        /// plan runs for every cache.
+        #[arg(long)]
+        cache: Option<String>,
+        /// Delete the eligible artifacts. Without this flag the
+        /// command is a dry run and deletes nothing.
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Debug, clap::Args)]
@@ -113,6 +133,17 @@ fn main() -> Result<()> {
         Command::ShowSphincsPublicKey { secret_file } => {
             let keypair = read_sphincs_keypair_file(&secret_file)?;
             println!("{}", keypair.to_public_key().export());
+            Ok(())
+        }
+        Command::ArtifactRetention { cache, apply } => {
+            let config = load_config(opts.config.as_deref(), false)?;
+            let runtime = tokio::runtime::Runtime::new()?;
+            let report = runtime.block_on(bunker_server::retention::run_with_config(
+                &config,
+                cache.as_deref(),
+                apply,
+            ))?;
+            print!("{report}");
             Ok(())
         }
         Command::MigrateCacheKeys => {

@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use anyhow::anyhow;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::{Extension, Json};
@@ -19,7 +19,7 @@ use bunker_common::names::CacheName;
 
 use crate::app::{auth_cache, require, sign_classical_for_cache, AppState, ReqState, Result, ServerError};
 use crate::db::ArtifactRow;
-use crate::storage::Download;
+use crate::storage::{Download, Storage};
 
 const LATEST: &str = "latest";
 
@@ -341,7 +341,6 @@ pub async fn upload_artifact(
             } else {
                 (existing.signature.clone(), existing.sphincs_signature.clone(), recorded)
             };
-        let _ = effective;
         state.db.set_artifact_upload_state(upload_id, "completed")?;
         return Ok(Json(ArtifactUploadResponse {
             cache: info.cache.clone(),
@@ -352,6 +351,7 @@ pub async fn upload_artifact(
             size: existing.size as u64,
             signature,
             sphincs_signature,
+            provenance: effective,
         })
         .into_response());
     }
@@ -401,6 +401,7 @@ pub async fn upload_artifact(
         size,
         signature: Some(signature),
         sphincs_signature,
+        provenance: declared,
     })
     .into_response())
 }
@@ -652,6 +653,32 @@ pub async fn download_artifact(
 
 // ---- Delete -------------------------------------------------------------------
 
+/// Deletes one recorded artifact: its row, its claim on the
+/// `latest` pointer, and — when no other artifact in the cache
+/// shares its digest — its stored object.
+///
+/// This is the one deletion path for recorded artifacts. The
+/// delete endpoint runs it after authorization and lookup;
+/// artifact retention ([`crate::retention`]) runs it for the
+/// artifacts its policy selects. Both inherit the same contract:
+/// the pointer never dangles onto a deleted row, and an object
+/// survives while any recorded artifact still references its
+/// digest.
+pub async fn delete_artifact_record(
+    db: &crate::db::Db,
+    storage: &Storage,
+    artifact: &ArtifactRow,
+) -> anyhow::Result<()> {
+    let remaining = db.delete_artifact_settle_latest(artifact)?;
+    if remaining == 0 {
+        let remote = storage.artifact_file(artifact.cache_id, &hex::encode(&artifact.sha256));
+        if let Err(e) = storage.delete_if_present(&remote).await {
+            eprintln!("Failed to delete artifact object {}: {e}", remote.id());
+        }
+    }
+    Ok(())
+}
+
 pub async fn delete_artifact(
     State(state): State<Arc<AppState>>,
     Extension(req): Extension<Arc<ReqState>>,
@@ -664,14 +691,186 @@ pub async fn delete_artifact(
         .db
         .find_artifact(cache.id, &name, &version, &filename)?
         .ok_or_else(ServerError::not_found)?;
-    let remaining = state.db.delete_artifact_settle_latest(&artifact)?;
-    if remaining == 0 {
-        let remote = state
-            .storage
-            .artifact_file(cache.id, &hex::encode(&artifact.sha256));
-        if let Err(e) = state.storage.delete_if_present(&remote).await {
-            eprintln!("Failed to delete artifact object {}: {e}", remote.id());
-        }
-    }
+    delete_artifact_record(&state.db, &state.storage, &artifact).await?;
     Ok(StatusCode::OK.into_response())
+}
+
+// ---- Listing (follow-ons A2) --------------------------------------------------
+
+/// Query parameters of the listing endpoints.
+#[derive(Debug, serde::Deserialize)]
+pub struct ListQuery {
+    /// Maximum entries in this page.
+    pub limit: Option<u64>,
+    /// Entries to skip before this page.
+    pub offset: Option<u64>,
+    /// Name prefix filter (cache index only).
+    pub prefix: Option<String>,
+}
+
+/// The default page size of the listing endpoints.
+const DEFAULT_LIST_LIMIT: u64 = 100;
+
+/// The largest page the listing endpoints serve in one response.
+/// Pagination is explicit — a caller that wants more follows
+/// `next_offset` — so a page cap costs nothing but honesty.
+const MAX_LIST_LIMIT: u64 = 1000;
+
+/// Resolves a listing page: the limit, clamped to
+/// `1..=MAX_LIST_LIMIT`, and the offset.
+fn list_page(query: &ListQuery) -> (u64, u64) {
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_LIST_LIMIT)
+        .clamp(1, MAX_LIST_LIMIT);
+    (limit, query.offset.unwrap_or(0))
+}
+
+/// Builds the listing entry for one artifact row. `created_at` is
+/// stored in milliseconds; the wire shape is RFC 3339 UTC.
+fn list_entry(artifact: &ArtifactRow, latest_artifact_id: Option<i64>) -> ArtifactListEntry {
+    ArtifactListEntry {
+        name: artifact.name.clone(),
+        version: artifact.version.clone(),
+        filename: artifact.filename.clone(),
+        sha256: hex::encode(&artifact.sha256),
+        size: artifact.size as u64,
+        content_type: artifact.content_type.clone(),
+        signature: artifact.signature.clone(),
+        pinned: artifact.pinned,
+        is_latest: latest_artifact_id == Some(artifact.id),
+        provenance: provenance_of(artifact),
+        created_at: chrono::DateTime::from_timestamp_millis(artifact.created_at)
+            .map(|t| t.to_rfc3339())
+            .unwrap_or_default(),
+    }
+}
+
+/// Lists one artifact name's recorded artifacts in a cache.
+///
+/// `GET /_api/v1/artifacts/:cache/:name`
+///
+/// Authorization is the `pull` permission — the same one a
+/// download requires — so a token that can fetch artifacts can
+/// enumerate them, and a push-only token learns nothing about
+/// what the cache holds. Entries are newest recorded first, and
+/// the response carries the total and the next page's offset: a
+/// truncated listing is a typed fact, never a silent short list.
+pub async fn list_artifacts(
+    State(state): State<Arc<AppState>>,
+    Extension(req): Extension<Arc<ReqState>>,
+    Path((cache_name, name)): Path<(CacheName, String)>,
+    Query(query): Query<ListQuery>,
+) -> Result<Response> {
+    validate_token("name", &name, 50)?;
+    let (cache, perm) = auth_cache(&state, &req, &cache_name)?;
+    require(&perm, perm.pull)?;
+    if cache.is_public {
+        req.set_public_cache();
+    }
+    let (limit, offset) = list_page(&query);
+    let (rows, total) = state.db.list_artifacts_page(cache.id, &name, limit, offset)?;
+    let latest_artifact_id = state.db.latest_pointer(cache.id, &name)?;
+    let artifacts: Vec<ArtifactListEntry> =
+        rows.iter().map(|row| list_entry(row, latest_artifact_id)).collect();
+    let next = offset + artifacts.len() as u64;
+    let next_offset = if next < total { Some(next) } else { None };
+    Ok(Json(ArtifactListResponse {
+        cache: cache_name,
+        name,
+        artifacts,
+        total,
+        next_offset,
+    })
+    .into_response())
+}
+
+/// Indexes a cache's artifact names.
+///
+/// `GET /_api/v1/artifacts/:cache`
+///
+/// The discovery surface the per-name listing hangs off: every
+/// artifact name in the cache with its version count, artifact
+/// count, total size, and the version its `latest` pointer
+/// resolves to. `?prefix=` narrows the index to names starting
+/// with the prefix. Authorization is the `pull` permission, as
+/// for the per-name listing. Pagination is explicit, as in the
+/// per-name listing: `total` counts every name the filter admits.
+pub async fn list_artifact_names(
+    State(state): State<Arc<AppState>>,
+    Extension(req): Extension<Arc<ReqState>>,
+    Path(cache_name): Path<CacheName>,
+    Query(query): Query<ListQuery>,
+) -> Result<Response> {
+    let prefix = query.prefix.as_deref().unwrap_or_default();
+    if !prefix.is_empty() {
+        validate_token("name prefix", prefix, 50)?;
+    }
+    let (cache, perm) = auth_cache(&state, &req, &cache_name)?;
+    require(&perm, perm.pull)?;
+    if cache.is_public {
+        req.set_public_cache();
+    }
+    let (limit, offset) = list_page(&query);
+    let summaries = state.db.artifact_name_summaries(cache.id)?;
+    let filtered: Vec<&(String, u64, u64, u64, Option<String>)> = summaries
+        .iter()
+        .filter(|(name, ..)| prefix.is_empty() || name.starts_with(prefix))
+        .collect();
+    let total = filtered.len() as u64;
+    let page: Vec<ArtifactNameSummary> = filtered
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+        .map(|(name, versions, artifacts, total_size, latest_version)| ArtifactNameSummary {
+            name: name.clone(),
+            versions: *versions,
+            artifacts: *artifacts,
+            total_size: *total_size,
+            latest_version: latest_version.clone(),
+        })
+        .collect();
+    let next = offset + page.len() as u64;
+    let next_offset = if next < total { Some(next) } else { None };
+    Ok(Json(ArtifactIndexResponse {
+        cache: cache_name,
+        names: page,
+        total,
+        next_offset,
+    })
+    .into_response())
+}
+
+// ---- Pin (follow-ons A3) --------------------------------------------------------
+
+/// Sets an artifact's retention pin.
+///
+/// `PATCH /_api/v1/artifacts/:cache/:name/:version/:file`
+///
+/// A pinned artifact is exempt from retention pruning however old
+/// it is and however many newer versions exist; unpinning returns
+/// it to the policy. Pinning is cache administration, so
+/// authorization is the `configure_cache` permission — the same
+/// one that sets the cache's other configuration. The response is
+/// the artifact's listing entry after the change.
+pub async fn set_artifact_pinned(
+    State(state): State<Arc<AppState>>,
+    Extension(req): Extension<Arc<ReqState>>,
+    Path((cache_name, name, version, filename)): Path<(CacheName, String, String, String)>,
+    Json(payload): Json<ArtifactPinRequest>,
+) -> Result<Response> {
+    validate_address(&name, &version, &filename, false)?;
+    let (cache, perm) = auth_cache(&state, &req, &cache_name)?;
+    require(&perm, perm.configure_cache)?;
+    let artifact = state
+        .db
+        .find_artifact(cache.id, &name, &version, &filename)?
+        .ok_or_else(ServerError::not_found)?;
+    state.db.set_artifact_pinned(artifact.id, payload.pinned)?;
+    let artifact = state
+        .db
+        .find_artifact(cache.id, &name, &version, &filename)?
+        .ok_or_else(ServerError::not_found)?;
+    let latest_artifact_id = state.db.latest_pointer(cache.id, &name)?;
+    Ok(Json(list_entry(&artifact, latest_artifact_id)).into_response())
 }

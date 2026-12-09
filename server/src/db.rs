@@ -32,6 +32,13 @@ pub struct CacheRow {
     /// keypair moves to file custody (the `keypair` column is then
     /// emptied and kept as the legacy-custody marker).
     pub public_key: Option<String>,
+    /// Per-cache artifact retention keep-last (follow-ons A3):
+    /// NULL inherits the server `[artifacts]` default, 0 disables
+    /// the dimension for this cache.
+    pub artifact_retention_keep_last: Option<i64>,
+    /// Per-cache artifact retention max age, in seconds (A3):
+    /// NULL inherits the server default, 0 disables the dimension.
+    pub artifact_retention_max_age_seconds: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +112,9 @@ pub struct ArtifactRow {
     pub drv_path: Option<String>,
     pub store_path: Option<String>,
     pub system: Option<String>,
+    /// Whether the artifact is pinned against retention pruning
+    /// (follow-ons A3).
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -133,7 +143,9 @@ CREATE TABLE IF NOT EXISTS cache (
   created_at INTEGER NOT NULL,
   deleted_at INTEGER,
   retention_period INTEGER,
-  public_key TEXT
+  public_key TEXT,
+  artifact_retention_keep_last INTEGER,
+  artifact_retention_max_age_seconds INTEGER
 );
 CREATE TABLE IF NOT EXISTS nar (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -201,6 +213,7 @@ CREATE TABLE IF NOT EXISTS artifact (
   drv_path TEXT,
   store_path TEXT,
   system TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0,
   UNIQUE (cache_id, name, version, filename)
 );
 CREATE TABLE IF NOT EXISTS artifact_latest (
@@ -241,11 +254,13 @@ fn cache_from_row(r: &rusqlite::Row) -> rusqlite::Result<CacheRow> {
         deleted_at: r.get(8)?,
         retention_period: r.get(9)?,
         public_key: r.get(10)?,
+        artifact_retention_keep_last: r.get(11)?,
+        artifact_retention_max_age_seconds: r.get(12)?,
     })
 }
 
 const CACHE_COLS: &str =
-    "id, name, keypair, is_public, store_dir, priority, created_at, upstream_cache_key_names, deleted_at, retention_period, public_key";
+    "id, name, keypair, is_public, store_dir, priority, created_at, upstream_cache_key_names, deleted_at, retention_period, public_key, artifact_retention_keep_last, artifact_retention_max_age_seconds";
 
 fn nar_from_row(r: &rusqlite::Row) -> rusqlite::Result<NarRow> {
     Ok(NarRow {
@@ -300,11 +315,12 @@ fn artifact_from_row(r: &rusqlite::Row) -> rusqlite::Result<ArtifactRow> {
         drv_path: r.get(12)?,
         store_path: r.get(13)?,
         system: r.get(14)?,
+        pinned: r.get::<_, i64>(15)? != 0,
     })
 }
 
 const ARTIFACT_COLS: &str =
-    "id, cache_id, name, version, filename, size, sha256, content_type, created_at, updated_at, signature, sphincs_signature, drv_path, store_path, system";
+    "id, cache_id, name, version, filename, size, sha256, content_type, created_at, updated_at, signature, sphincs_signature, drv_path, store_path, system, pinned";
 
 impl Db {
     pub fn open(url: &str) -> Result<Self> {
@@ -446,6 +462,7 @@ impl Db {
         priority: Option<i32>,
         upstream: Option<&[String]>,
         retention: Option<Option<i64>>,
+        artifact_retention: Option<(Option<Option<i64>>, Option<Option<i64>>)>,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         if let Some(v) = keypair {
@@ -485,6 +502,20 @@ impl Db {
                 "UPDATE cache SET retention_period = ?1 WHERE id = ?2",
                 params![v, id],
             )?;
+        }
+        if let Some((keep_last, max_age_seconds)) = artifact_retention {
+            if let Some(v) = keep_last {
+                conn.execute(
+                    "UPDATE cache SET artifact_retention_keep_last = ?1 WHERE id = ?2",
+                    params![v, id],
+                )?;
+            }
+            if let Some(v) = max_age_seconds {
+                conn.execute(
+                    "UPDATE cache SET artifact_retention_max_age_seconds = ?1 WHERE id = ?2",
+                    params![v, id],
+                )?;
+            }
         }
         Ok(())
     }
@@ -973,7 +1004,7 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let row = conn
             .query_row(
-                "SELECT a.id, a.cache_id, a.name, a.version, a.filename, a.size, a.sha256, a.content_type, a.created_at, a.updated_at, a.signature, a.sphincs_signature, a.drv_path, a.store_path, a.system
+                "SELECT a.id, a.cache_id, a.name, a.version, a.filename, a.size, a.sha256, a.content_type, a.created_at, a.updated_at, a.signature, a.sphincs_signature, a.drv_path, a.store_path, a.system, a.pinned
                  FROM artifact a JOIN artifact_latest l ON l.latest_artifact_id = a.id WHERE l.cache_id = ?1 AND l.name = ?2",
                 params![cache_id, name],
                 artifact_from_row,
@@ -992,6 +1023,101 @@ impl Db {
             )
             .optional()?;
         Ok(id)
+    }
+
+    /// Sets an artifact's retention pin (follow-ons A3).
+    pub fn set_artifact_pinned(&self, id: i64, pinned: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE artifact SET pinned = ?1 WHERE id = ?2",
+            params![pinned as i64, id],
+        )?;
+        Ok(())
+    }
+
+    /// One page of a name's artifacts, newest recorded first, with
+    /// the total count of the name's artifacts in the cache
+    /// (follow-ons A2 listing).
+    pub fn list_artifacts_page(
+        &self,
+        cache_id: i64,
+        name: &str,
+        limit: u64,
+        offset: u64,
+    ) -> Result<(Vec<ArtifactRow>, u64)> {
+        let conn = self.conn.lock().unwrap();
+        let total: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM artifact WHERE cache_id = ?1 AND name = ?2",
+            params![cache_id, name],
+            |r| r.get(0),
+        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ARTIFACT_COLS} FROM artifact WHERE cache_id = ?1 AND name = ?2 ORDER BY id DESC LIMIT ?3 OFFSET ?4"
+        ))?;
+        let rows = stmt
+            .query_map(params![cache_id, name, limit as i64, offset as i64], artifact_from_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok((rows, total as u64))
+    }
+
+    /// Every artifact row of a cache (retention planning reads the
+    /// whole set; ranking is per name over recording order).
+    pub fn all_artifacts_of_cache(&self, cache_id: i64) -> Result<Vec<ArtifactRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ARTIFACT_COLS} FROM artifact WHERE cache_id = ?1 ORDER BY id"
+        ))?;
+        let rows = stmt
+            .query_map(params![cache_id], artifact_from_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The artifact ids the cache's `latest` pointers name, per name.
+    pub fn latest_artifact_ids(&self, cache_id: i64) -> Result<Vec<(String, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT name, latest_artifact_id FROM artifact_latest WHERE cache_id = ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![cache_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// The cache-level artifact index (follow-ons A2): one summary
+    /// per distinct artifact name, in name order — (name, distinct
+    /// versions, artifact count, total size, latest version).
+    pub fn artifact_name_summaries(
+        &self,
+        cache_id: i64,
+    ) -> Result<Vec<(String, u64, u64, u64, Option<String>)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT a.name,
+                    COUNT(DISTINCT a.version),
+                    COUNT(*),
+                    COALESCE(SUM(a.size), 0),
+                    (SELECT a2.version FROM artifact a2
+                      JOIN artifact_latest l ON l.latest_artifact_id = a2.id
+                      WHERE l.cache_id = a.cache_id AND l.name = a.name)
+             FROM artifact a WHERE a.cache_id = ?1
+             GROUP BY a.name ORDER BY a.name",
+        )?;
+        let rows = stmt
+            .query_map(params![cache_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)? as u64,
+                    r.get::<_, i64>(3)? as u64,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Deletes an artifact row and settles the latest pointer in one
@@ -1168,6 +1294,10 @@ const COLUMN_ADDS: &[(&str, &str, &str)] = &[
     ("artifact", "drv_path", "TEXT"),
     ("artifact", "store_path", "TEXT"),
     ("artifact", "system", "TEXT"),
+    // Lane E (follow-ons A3): retention pin + per-cache policy.
+    ("artifact", "pinned", "INTEGER NOT NULL DEFAULT 0"),
+    ("cache", "artifact_retention_keep_last", "INTEGER"),
+    ("cache", "artifact_retention_max_age_seconds", "INTEGER"),
 ];
 
 fn apply_column_adds(conn: &Connection) -> Result<()> {
@@ -1223,6 +1353,11 @@ mod tests {
         let artifact = db.find_artifact(1, "app", "1.0.0", "app.tar").unwrap().expect("old artifact row intact");
         assert_eq!(artifact.signature, None);
         assert_eq!(artifact.size, 3);
+        // Lane E's column-adds land on the old shape too: the pin
+        // defaults to unpinned and the retention policy to inherit.
+        assert!(!artifact.pinned);
+        assert_eq!(cache.artifact_retention_keep_last, None);
+        assert_eq!(cache.artifact_retention_max_age_seconds, None);
         db.heartbeat().unwrap();
     }
 }

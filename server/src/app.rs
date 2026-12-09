@@ -590,6 +590,27 @@ fn cache_config_document(
             Some(secs) => RetentionPeriodConfig::Period(secs as u32),
             None => RetentionPeriodConfig::Global,
         }),
+        // The artifact retention policy (follow-ons A3) is served
+        // only when the cache carries one of its own: a cache
+        // without a per-cache policy serves exactly the shape it
+        // served before the policy existed, and a consumer reads
+        // the absent field as "inherits the server defaults".
+        artifact_retention: if cache.artifact_retention_keep_last.is_some()
+            || cache.artifact_retention_max_age_seconds.is_some()
+        {
+            Some(ArtifactRetentionConfig {
+                keep_last: Some(match cache.artifact_retention_keep_last {
+                    Some(keep_last) => KeepLastConfig::Count(keep_last as u32),
+                    None => KeepLastConfig::Global,
+                }),
+                max_age: Some(match cache.artifact_retention_max_age_seconds {
+                    Some(max_age) => MaxAgeConfig::Seconds(max_age as u64),
+                    None => MaxAgeConfig::Global,
+                }),
+            })
+        } else {
+            None
+        },
     })
 }
 
@@ -656,12 +677,21 @@ async fn configure_cache_config(
     if patch.retention_period.is_some() {
         require(&perm, perm.configure_cache_retention)?;
     }
+    if patch.artifact_retention.is_some() {
+        // The artifact retention policy is retention
+        // configuration, so it takes the retention permission —
+        // the same split the retention period uses: holding
+        // `configure_cache` alone does not entitle a token to
+        // decide what the cache keeps (follow-ons A3).
+        require(&perm, perm.configure_cache_retention)?;
+    }
     if patch.keypair.is_none()
         && patch.is_public.is_none()
         && patch.store_dir.is_none()
         && patch.priority.is_none()
         && patch.upstream_cache_key_names.is_none()
         && patch.retention_period.is_none()
+        && patch.artifact_retention.is_none()
     {
         return Err(ServerError::request_error(anyhow!(
             "No modifiable fields were set."
@@ -678,6 +708,17 @@ async fn configure_cache_config(
         RetentionPeriodConfig::Period(secs) => Some(*secs as i64),
         RetentionPeriodConfig::Global => None,
     });
+    let artifact_retention = patch.artifact_retention.as_ref().map(|ar| {
+        let keep_last = ar.keep_last.as_ref().map(|k| match k {
+            KeepLastConfig::Count(count) => Some(*count as i64),
+            KeepLastConfig::Global => None,
+        });
+        let max_age = ar.max_age.as_ref().map(|m| match m {
+            MaxAgeConfig::Seconds(seconds) => Some(*seconds as i64),
+            MaxAgeConfig::Global => None,
+        });
+        (keep_last, max_age)
+    });
     state.db.update_cache_config(
         cache.id,
         keypair.as_deref(),
@@ -686,6 +727,7 @@ async fn configure_cache_config(
         patch.priority,
         patch.upstream_cache_key_names.as_deref(),
         retention,
+        artifact_retention,
     )?;
     let cache = state
         .db
@@ -1026,8 +1068,17 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/:cache/:path", get(get_narinfo))
         .route("/_api/v1/artifacts", put(crate::artifacts::upload_artifact))
         .route(
+            "/_api/v1/artifacts/:cache",
+            get(crate::artifacts::list_artifact_names),
+        )
+        .route(
+            "/_api/v1/artifacts/:cache/:name",
+            get(crate::artifacts::list_artifacts),
+        )
+        .route(
             "/_api/v1/artifacts/:cache/:name/:version/:file",
-            delete(crate::artifacts::delete_artifact),
+            delete(crate::artifacts::delete_artifact)
+                .patch(crate::artifacts::set_artifact_pinned),
         )
         .route("/_api/v1/get-missing-paths", post(get_missing_paths))
         .route("/_api/v1/upload-path", put(upload_path))

@@ -179,18 +179,36 @@ fn default_gc_interval() -> Duration {
 pub struct ArtifactsConfig {
     #[serde(rename = "max-size", default = "default_max_artifact_size")]
     pub max_size: u64,
+    /// Default artifact retention: keep this many newest versions
+    /// of each artifact name (follow-ons A3). Applies to caches
+    /// whose own keep-last column is unset. Zero (the default)
+    /// disables the keep-last dimension unless a cache sets it.
+    #[serde(rename = "default-keep-last", default)]
+    pub default_keep_last: u32,
+    /// Default artifact retention: prune artifacts recorded longer
+    /// ago than this (A3). Applies to caches whose own max-age
+    /// column is unset. Zero (the default) disables the max-age
+    /// dimension unless a cache sets it.
+    #[serde(rename = "default-max-age", with = "humantime_serde", default = "default_artifact_max_age")]
+    pub default_max_age: Duration,
 }
 
 impl Default for ArtifactsConfig {
     fn default() -> Self {
         Self {
             max_size: DEFAULT_MAX_ARTIFACT_SIZE,
+            default_keep_last: 0,
+            default_max_age: Duration::ZERO,
         }
     }
 }
 
 fn default_max_artifact_size() -> u64 {
     DEFAULT_MAX_ARTIFACT_SIZE
+}
+
+fn default_artifact_max_age() -> Duration {
+    Duration::ZERO
 }
 
 #[derive(Clone)]

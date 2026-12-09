@@ -322,6 +322,81 @@ impl ApiClient {
         Ok(res.json().await?)
     }
 
+    async fn list_artifacts(
+        &self,
+        cache: &CacheName,
+        name: &str,
+        limit: Option<u64>,
+        offset: Option<u64>,
+    ) -> Result<ArtifactListResponse> {
+        let mut url = self.url(&format!(
+            "_api/v1/artifacts/{}/{}",
+            cache.as_str(),
+            name
+        ))?;
+        {
+            let mut query = url.query_pairs_mut();
+            if let Some(limit) = limit {
+                query.append_pair("limit", &limit.to_string());
+            }
+            if let Some(offset) = offset {
+                query.append_pair("offset", &offset.to_string());
+            }
+        }
+        let res = error_for_status(self.http.get(url).send().await?).await?;
+        Ok(res.json().await?)
+    }
+
+    async fn list_artifact_names(
+        &self,
+        cache: &CacheName,
+        prefix: Option<&str>,
+        limit: Option<u64>,
+        offset: Option<u64>,
+    ) -> Result<ArtifactIndexResponse> {
+        let mut url = self.url(&format!("_api/v1/artifacts/{}", cache.as_str()))?;
+        {
+            let mut query = url.query_pairs_mut();
+            if let Some(prefix) = prefix {
+                query.append_pair("prefix", prefix);
+            }
+            if let Some(limit) = limit {
+                query.append_pair("limit", &limit.to_string());
+            }
+            if let Some(offset) = offset {
+                query.append_pair("offset", &offset.to_string());
+            }
+        }
+        let res = error_for_status(self.http.get(url).send().await?).await?;
+        Ok(res.json().await?)
+    }
+
+    async fn set_artifact_pinned(
+        &self,
+        cache: &CacheName,
+        name: &str,
+        version: &str,
+        file: &str,
+        pinned: bool,
+    ) -> Result<ArtifactListEntry> {
+        let url = self.url(&format!(
+            "_api/v1/artifacts/{}/{}/{}/{}",
+            cache.as_str(),
+            name,
+            version,
+            file
+        ))?;
+        let res = error_for_status(
+            self.http
+                .patch(url)
+                .json(&ArtifactPinRequest { pinned })
+                .send()
+                .await?,
+        )
+        .await?;
+        Ok(res.json().await?)
+    }
+
     async fn delete_artifact(
         &self,
         cache: &CacheName,
@@ -890,6 +965,15 @@ enum ArtifactCommand {
         #[arg(long)]
         version: String,
         file: PathBuf,
+        /// Record provenance for the artifact from this derivation
+        /// (follow-ons A4): the derivation path is recorded, and
+        /// the output store path and system are read from the
+        /// derivation through the local Nix store. Explicit
+        /// `--provenance-*` values win over the resolved ones.
+        /// Resolution is client-side only — the server never
+        /// resolves derivations (invariant I-7).
+        #[arg(long)]
+        from_derivation: Option<PathBuf>,
         /// Provenance: the derivation that produced the artifact.
         #[arg(long)]
         provenance_drv: Option<String>,
@@ -899,6 +983,40 @@ enum ArtifactCommand {
         /// Provenance: the system the artifact was built for.
         #[arg(long)]
         provenance_system: Option<String>,
+    },
+    /// List the artifacts recorded in a cache.
+    #[command(name = "ls", disable_version_flag = true)]
+    Ls {
+        cache: CacheRef,
+        /// List this artifact name's artifacts instead of the
+        /// cache index.
+        #[arg(long)]
+        name: Option<String>,
+        /// Only list names starting with this prefix (index only).
+        #[arg(long)]
+        prefix: Option<String>,
+    },
+    /// Pin an artifact against retention pruning.
+    #[command(name = "pin", disable_version_flag = true)]
+    Pin {
+        cache: CacheRef,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        file: String,
+    },
+    /// Return a pinned artifact to the retention policy.
+    #[command(name = "unpin", disable_version_flag = true)]
+    Unpin {
+        cache: CacheRef,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        version: String,
+        #[arg(long)]
+        file: String,
     },
     /// Download an artifact.
     #[command(name = "pull", disable_version_flag = true)]
@@ -1236,6 +1354,123 @@ fn validate_artifact_address(name: &str, version: &str, file: &str) -> Result<()
     Ok(())
 }
 
+/// Resolves the provenance a push declares (follow-ons A4): the
+/// explicit `--provenance-*` values win; `--from-derivation`
+/// fills the rest in from the local Nix store. No flags at all
+/// declares no provenance, exactly as before provenance existed.
+fn resolve_push_provenance(
+    from_derivation: Option<&Path>,
+    provenance_drv: Option<String>,
+    provenance_store_path: Option<String>,
+    provenance_system: Option<String>,
+) -> Result<Option<ArtifactProvenance>> {
+    let mut provenance = ArtifactProvenance {
+        drv_path: provenance_drv,
+        store_path: provenance_store_path,
+        system: provenance_system,
+    };
+    if let Some(drv) = from_derivation {
+        let resolved = derivation_provenance(drv)?;
+        if provenance.drv_path.is_none() {
+            provenance.drv_path = Some(drv.display().to_string());
+        }
+        if provenance.store_path.is_none() {
+            provenance.store_path = resolved.store_path;
+        }
+        if provenance.system.is_none() {
+            provenance.system = resolved.system;
+        }
+    }
+    if provenance.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(provenance))
+    }
+}
+
+/// Reads a derivation's provenance through the local Nix store:
+/// the store path of its first output (`nix-store --query
+/// --outputs`) and its system (`nix derivation show`).
+///
+/// This is a client-side read of the publisher's own store — the
+/// bunker server never runs it (invariant I-7: the cache is a
+/// rendezvous, not a computer).
+fn derivation_provenance(drv: &Path) -> Result<ArtifactProvenance> {
+    let drv_arg = drv.display().to_string();
+    let outputs = run_stdout("nix-store", &["--query", "--outputs", &drv_arg])?;
+    let store_path = outputs
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned);
+    let show = run_stdout("nix", &["derivation", "show", &drv_arg])?;
+    let system = parse_derivation_system(&show)?;
+    Ok(ArtifactProvenance {
+        drv_path: Some(drv_arg),
+        store_path,
+        system,
+    })
+}
+
+/// Extracts the `system` field from `nix derivation show` output:
+/// a JSON object keyed by derivation path.
+fn parse_derivation_system(show_json: &str) -> Result<Option<String>> {
+    let parsed: serde_json::Value = serde_json::from_str(show_json)?;
+    let derivations = parsed
+        .as_object()
+        .ok_or_else(|| anyhow!("nix derivation show did not return a JSON object"))?;
+    let Some(derivation) = derivations.values().next() else {
+        return Ok(None);
+    };
+    Ok(derivation
+        .get("system")
+        .and_then(|system| system.as_str())
+        .map(str::to_owned))
+}
+
+/// Prints recorded provenance in `key: value` lines.
+fn print_provenance(provenance: &ArtifactProvenance) {
+    if let Some(drv_path) = &provenance.drv_path {
+        println!("provenance drv: {drv_path}");
+    }
+    if let Some(store_path) = &provenance.store_path {
+        println!("provenance store path: {store_path}");
+    }
+    if let Some(system) = &provenance.system {
+        println!("provenance system: {system}");
+    }
+}
+
+/// Pin an artifact against retention pruning (`pin`), or return
+/// it to the retention policy (`unpin`) (follow-ons A3). You need
+/// the `configure_cache` permission on the cache.
+async fn pin_artifact_cmd(
+    config: &ClientConfig,
+    cache_ref: CacheRef,
+    name: String,
+    version: String,
+    file: String,
+    pinned: bool,
+) -> Result<()> {
+    validate_artifact_address(&name, &version, &file)?;
+    let (_server_name, server, cache) = resolve_cache_ref(config, &cache_ref)?;
+    let mut client = ApiClient::new(&server)?;
+    let cache_config = client.get_cache_config(&cache).await?;
+    if let Some(endpoint) = &cache_config.api_endpoint {
+        if *endpoint != server.endpoint {
+            let _ = client.set_endpoint(endpoint);
+        }
+    }
+    let entry = client
+        .set_artifact_pinned(&cache, &name, &version, &file, pinned)
+        .await?;
+    println!(
+        "{} {} ({}) pinned={}",
+        entry.name, entry.version, entry.filename, entry.pinned
+    );
+    Ok(())
+}
+
 async fn cmd_artifact(command: ArtifactCommand) -> Result<()> {
     let config = ClientConfig::load()?;
     match command {
@@ -1244,6 +1479,7 @@ async fn cmd_artifact(command: ArtifactCommand) -> Result<()> {
             name,
             version,
             file,
+            from_derivation,
             provenance_drv,
             provenance_store_path,
             provenance_system,
@@ -1264,17 +1500,18 @@ async fn cmd_artifact(command: ArtifactCommand) -> Result<()> {
                     let _ = client.set_endpoint(endpoint);
                 }
             }
-            let provenance = ArtifactProvenance {
-                drv_path: provenance_drv,
-                store_path: provenance_store_path,
-                system: provenance_system,
-            };
+            let provenance = resolve_push_provenance(
+                from_derivation.as_deref(),
+                provenance_drv,
+                provenance_store_path,
+                provenance_system,
+            )?;
             let info = ArtifactUploadRequest {
                 cache: cache.clone(),
                 name: name.clone(),
                 version: version.clone(),
                 filename: filename.clone(),
-                provenance: if provenance.is_empty() { None } else { Some(provenance) },
+                provenance,
             };
             let response = client.upload_artifact(&info, &sha_hex, size, &file).await?;
             println!("Uploaded {name} {version} ({filename})");
@@ -1286,8 +1523,99 @@ async fn cmd_artifact(command: ArtifactCommand) -> Result<()> {
             if let Some(signature) = &response.sphincs_signature {
                 println!("sphincs-signature: {signature}");
             }
+            if let Some(provenance) = &response.provenance {
+                print_provenance(provenance);
+            }
             Ok(())
         }
+        ArtifactCommand::Ls {
+            cache: cache_ref,
+            name,
+            prefix,
+        } => {
+            let (_server_name, server, cache) = resolve_cache_ref(&config, &cache_ref)?;
+            let mut client = ApiClient::new(&server)?;
+            let cache_config = client.get_cache_config(&cache).await?;
+            if let Some(endpoint) = &cache_config.api_endpoint {
+                if *endpoint != server.endpoint {
+                    let _ = client.set_endpoint(endpoint);
+                }
+            }
+            // Pages are followed automatically: the listing is
+            // complete or the command fails — never silently
+            // truncated.
+            const PAGE: u64 = 200;
+            if let Some(name) = &name {
+                let mut offset = None;
+                loop {
+                    let page = client
+                        .list_artifacts(&cache, name, Some(PAGE), offset)
+                        .await?;
+                    for entry in &page.artifacts {
+                        let mut flags = String::new();
+                        if entry.is_latest {
+                            flags.push_str(" latest");
+                        }
+                        if entry.pinned {
+                            flags.push_str(" pinned");
+                        }
+                        println!(
+                            "{} {} ({}) sha256={} size={}{}",
+                            entry.name, entry.version, entry.filename, entry.sha256, entry.size, flags
+                        );
+                        if let Some(provenance) = &entry.provenance {
+                            if let Some(drv_path) = &provenance.drv_path {
+                                println!("    drv: {drv_path}");
+                            }
+                            if let Some(store_path) = &provenance.store_path {
+                                println!("    store: {store_path}");
+                            }
+                            if let Some(system) = &provenance.system {
+                                println!("    system: {system}");
+                            }
+                        }
+                    }
+                    match page.next_offset {
+                        Some(next) => offset = Some(next),
+                        None => break,
+                    }
+                }
+            } else {
+                let mut offset = None;
+                loop {
+                    let page = client
+                        .list_artifact_names(&cache, prefix.as_deref(), Some(PAGE), offset)
+                        .await?;
+                    for summary in &page.names {
+                        println!(
+                            "{} versions={} artifacts={} size={} latest={}",
+                            summary.name,
+                            summary.versions,
+                            summary.artifacts,
+                            summary.total_size,
+                            summary.latest_version.as_deref().unwrap_or("-")
+                        );
+                    }
+                    match page.next_offset {
+                        Some(next) => offset = Some(next),
+                        None => break,
+                    }
+                }
+            }
+            Ok(())
+        }
+        ArtifactCommand::Pin {
+            cache: cache_ref,
+            name,
+            version,
+            file,
+        } => pin_artifact_cmd(&config, cache_ref, name, version, file, true).await,
+        ArtifactCommand::Unpin {
+            cache: cache_ref,
+            name,
+            version,
+            file,
+        } => pin_artifact_cmd(&config, cache_ref, name, version, file, false).await,
         ArtifactCommand::Pull {
             cache: cache_ref,
             name,
@@ -1596,6 +1924,23 @@ async fn cmd_cache(command: CacheCommand) -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_system_from_derivation_show_output() {
+        let json = r#"{"/nix/store/aaaa-widget-1.0.0.drv":{"system":"x86_64-linux"}}"#;
+        assert_eq!(
+            parse_derivation_system(json).unwrap().as_deref(),
+            Some("x86_64-linux")
+        );
+        assert_eq!(parse_derivation_system("{}").unwrap(), None);
+        assert!(parse_derivation_system("not json").is_err());
+        assert!(parse_derivation_system("[]").is_err());
     }
 }
 

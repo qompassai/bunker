@@ -105,6 +105,12 @@ pub struct CacheConfig {
     pub upstream_cache_key_names: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retention_period: Option<RetentionPeriodConfig>,
+    /// The cache's artifact retention policy (follow-ons A3).
+    /// Served only when at least one dimension is set on the cache
+    /// itself; an absent field means the cache inherits both
+    /// dimensions from the server-wide `[artifacts]` defaults.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifact_retention: Option<ArtifactRetentionConfig>,
 }
 
 impl CacheConfig {
@@ -123,6 +129,34 @@ pub enum KeypairConfig {
 pub enum RetentionPeriodConfig {
     Global,
     Period(u32),
+}
+
+/// The artifact retention policy of a cache (follow-ons A3), in the
+/// same Global-or-explicit shape as [`RetentionPeriodConfig`]. Each
+/// dimension is independent: `Global` inherits the server-wide
+/// `[artifacts]` default, an explicit value sets the dimension for
+/// this cache, and an explicit zero disables the dimension for this
+/// cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRetentionConfig {
+    /// Keep this many newest versions of each artifact name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_last: Option<KeepLastConfig>,
+    /// Prune artifacts recorded more than this many seconds ago.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_age: Option<MaxAgeConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeepLastConfig {
+    Global,
+    Count(u32),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MaxAgeConfig {
+    Global,
+    Seconds(u64),
 }
 
 /// The provenance of an artifact (follow-ons A4): the derivation
@@ -196,4 +230,85 @@ pub struct ArtifactUploadResponse {
     pub signature: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sphincs_signature: Option<String>,
+    /// The provenance recorded for the artifact (follow-ons A4), as
+    /// declared by the upload. Absent when the artifact carries no
+    /// provenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ArtifactProvenance>,
+}
+
+/// One artifact in a listing response (follow-ons A2): its identity,
+/// digest and size, its signature, its provenance, and its retention
+/// posture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactListEntry {
+    pub name: String,
+    pub version: String,
+    pub filename: String,
+    /// Hex-encoded SHA-256 digest of the artifact's contents.
+    pub sha256: String,
+    pub size: u64,
+    pub content_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    /// Whether the artifact is pinned against retention pruning (A3).
+    pub pinned: bool,
+    /// Whether the `latest` pointer for the artifact's name currently
+    /// names this artifact.
+    pub is_latest: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ArtifactProvenance>,
+    /// When the artifact was recorded, as an RFC 3339 UTC timestamp.
+    pub created_at: String,
+}
+
+/// The listing of one artifact name's recorded artifacts (A2).
+/// Pagination is explicit: `total` counts every artifact of the name
+/// in the cache, and `next_offset` is present exactly when more
+/// remain past this page — never a silent truncation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactListResponse {
+    pub cache: CacheName,
+    pub name: String,
+    /// This page of artifacts, newest recorded first.
+    pub artifacts: Vec<ArtifactListEntry>,
+    pub total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
+}
+
+/// One artifact name in a cache-level listing (A2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactNameSummary {
+    pub name: String,
+    /// How many distinct versions of the name are recorded.
+    pub versions: u64,
+    /// How many artifacts (files) of the name are recorded.
+    pub artifacts: u64,
+    /// The total size of the name's artifacts, in bytes.
+    pub total_size: u64,
+    /// The version the `latest` pointer for the name currently
+    /// resolves to, when a pointer exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+}
+
+/// The cache-level artifact index (A2): every artifact name in the
+/// cache with its shape. Pagination is explicit, as in
+/// [`ArtifactListResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactIndexResponse {
+    pub cache: CacheName,
+    /// This page of artifact names, in name order.
+    pub names: Vec<ArtifactNameSummary>,
+    pub total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u64>,
+}
+
+/// A request to set an artifact's retention pin (A3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactPinRequest {
+    /// Whether the artifact is pinned against retention pruning.
+    pub pinned: bool,
 }
