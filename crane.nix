@@ -9,7 +9,6 @@
 , craneLib
 , rust
 , runCommand
-, writeReferencesToFile
 , pkg-config
 , installShellFiles
 , jq

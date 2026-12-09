@@ -60,17 +60,19 @@ in
     });
 
     perSystem = { self', pkgs, config, cranePkgs, ... }: (lib.mkMerge [
-      {
+      (lib.mkIf (inputs.fenix.packages ? ${pkgs.system}) {
         # The locked nixpkgs ships cargo/rustc 1.80, which cannot parse
         # the workspace's edition-2024 manifests. Pin the estate's Rust
         # 1.99.0 toolchain via fenix (same channel as glass) so the
         # crane builds use it; library inputs stay on the locked
-        # nixpkgs.
+        # nixpkgs. The pinned fenix rev ships no x86_64-darwin
+        # packages, so on systems fenix does not publish for the
+        # toolchain stays null and crane uses the nixpkgs toolchain.
         bunker.toolchain = (inputs.fenix.packages.${pkgs.system}.toolchainOf {
           channel = "1.99.0";
           sha256 = "sha256-zm3dyIY2T414ZRR3EhLOvptzG6gta4WZUcawzMUWtqI=";
         }).toolchain;
-      }
+      })
 
       {
         _module.args.cranePkgs = makeCranePkgs pkgs;
