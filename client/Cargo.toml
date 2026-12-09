@@ -4,9 +4,17 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[lib]
+name = "bunker_client"
+path = "src/lib.rs"
+
 [[bin]]
 name = "bunker"
 path = "src/main.rs"
+
+[[bin]]
+name = "bunker-mcp"
+path = "src/bin/bunker-mcp/main.rs"
 
 [dependencies]
 bunker-common = { path = "../common" }
@@ -18,9 +26,12 @@ hex = "0.4.3"
 humantime = "2.1.0"
 reqwest = { version = "0.12.4", default-features = false, features = ["json", "rustls-tls", "stream"] }
 futures = "0.3.28"
+# Fleet pin (D-113): one rmcp version across every estate server;
+# modern protocol era only (2026-07-28).
+rmcp = { version = "=3.8.0", default-features = false, features = ["server", "transport-io"] }
 serde = { version = "1.0.163", features = ["derive"] }
 serde_json = "1.0.96"
 sha2 = "0.10.6"
-tokio = { version = "1.28.2", features = ["fs", "io-util", "macros", "process", "rt-multi-thread"] }
+tokio = { version = "1.28.2", features = ["fs", "io-std", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["io"] }
 toml = "0.8.8"
