@@ -13,6 +13,22 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#ifdef BUNKER_NIX_2_28
+// Nix 2.28 moved the public headers to a per-component layout
+// (nix/store/..., nix/util/..., nix/main/...). It also split
+// openStore() and the global settings into their own headers,
+// which the flat headers used to declare or pull in transitively.
+#include <nix/store/store-api.hh>
+#include <nix/store/local-store.hh>
+#include <nix/store/remote-store.hh>
+#include <nix/store/uds-remote-store.hh>
+#include <nix/store/store-open.hh>
+#include <nix/store/globals.hh>
+#include <nix/util/hash.hh>
+#include <nix/store/path.hh>
+#include <nix/util/serialise.hh>
+#include <nix/main/shared.hh>
+#else
 #include <nix/store-api.hh>
 #include <nix/local-store.hh>
 #include <nix/remote-store.hh>
@@ -21,6 +37,7 @@
 #include <nix/path.hh>
 #include <nix/serialise.hh>
 #include <nix/shared.hh>
+#endif
 #include <rust/cxx.h>
 
 template<class T> using RVec = rust::Vec<T>;

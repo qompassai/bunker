@@ -53,6 +53,14 @@ let
     darwin.apple_sdk.frameworks.SystemConfiguration
     libiconv
   ];
+  # Shell command printing the lib dirs of the Nix libraries the
+  # client links against, colon-separated. The dirs are read from
+  # the same pkg-config metadata build.rs links against: since Nix
+  # 2.28 the libraries live in per-component packages (the combined
+  # `nix` package's lib dir no longer contains them), and the
+  # pkg-config Requires closure covers every component. For earlier
+  # releases this prints the single monolithic lib dir.
+  nixLibDirs = "pkg-config --libs-only-L nix-main nix-store | tr ' ' '\\n' | sed -n 's/^-L//p' | paste -sd: -";
   crossArgs = let
     rustTargetSpec = rust.toRustTargetSpec stdenv.hostPlatform;
     rustTargetSpecEnv = lib.toUpper (builtins.replaceStrings [ "-" ] [ "_" ] rustTargetSpec);
@@ -93,7 +101,7 @@ let
         # rpath is only patched in fixup, after postInstall --
         # point the loader at those lib dirs for completion
         # generation.
-        export LD_LIBRARY_PATH="${lib.makeLibraryPath [ nix stdenv.cc.cc.lib ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        export LD_LIBRARY_PATH="$(${nixLibDirs}):${lib.makeLibraryPath [ stdenv.cc.cc.lib ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
         installShellCompletion --cmd bunker \
           --bash <($out/bin/bunker gen-completions bash) \
           --zsh <($out/bin/bunker gen-completions zsh) \
@@ -106,7 +114,7 @@ let
     # start.
     postFixup = ''
       if [[ -f $out/bin/bunker ]]; then
-        patchelf --add-rpath "${lib.makeLibraryPath [ nix stdenv.cc.cc.lib ]}" $out/bin/bunker
+        patchelf --add-rpath "$(${nixLibDirs}):${lib.makeLibraryPath [ stdenv.cc.cc.lib ]}" $out/bin/bunker
       fi
     '';
     meta = with lib; {

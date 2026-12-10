@@ -92,7 +92,14 @@ RString CPathInfo::ca() {
 // =========
 
 CNixStore::CNixStore() {
+#ifdef BUNKER_NIX_2_28
+	// Since the 2.28 store rework, the parameter map is
+	// StoreReference::Params (a StringMap), no longer a plain
+	// std::map<std::string, std::string>.
+	nix::Store::Config::Params params;
+#else
 	std::map<std::string, std::string> params;
+#endif
 	std::lock_guard<std::mutex> lock(g_init_nix_mutex);
 
 	if (!g_init_nix_done) {
