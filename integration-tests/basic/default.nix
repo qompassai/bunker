@@ -4,6 +4,17 @@ let
 
   serverConfigFile = config.nodes.server.services.bunkerd.configFile;
 
+  # Whether the node's postgresql module is the nixpkgs 25.11
+  # generation, whose ensureDatabases/ensureUsers steps run in the
+  # separate postgresql-setup service instead of postgresql's
+  # postStart. Probed by the postgresql target's presence in the
+  # node's configuration: that generation's module defines the
+  # target (and the setup service) together, the old one neither.
+  # (Probing for the setup service itself would be self-fulfilling:
+  # this file's conditional definition below registers the
+  # attribute in both generations.)
+  postgresHasSetupService = config.nodes.server.systemd.targets ? postgresql;
+
   cmd = {
     bunkeradm = ". /etc/bunkerd.env && export BUNKER_SERVER_TOKEN_ED25519_SECRET_BASE64 && bunkerd-bunkeradm";
     bunkerd = ". /etc/bunkerd.env && export BUNKER_SERVER_TOKEN_ED25519_SECRET_BASE64 && bunkerd -f ${serverConfigFile}";
@@ -61,9 +72,20 @@ let
           ];
         };
 
-        systemd.services.postgresql.postStart = lib.mkAfter ''
+        # The database-ownership fixup must run after the module's
+        # ensureDatabases/ensureUsers steps. In the old module those
+        # steps are part of postgresql's postStart (whose preamble
+        # defines $PSQL); nixpkgs 25.11 moved them to the separate
+        # postgresql-setup service (psql on PATH, PGPORT set there).
+        # Append to whichever hook the node's module generation runs
+        # them in.
+        systemd.services.postgresql.postStart = lib.mkIf (!postgresHasSetupService) (lib.mkAfter ''
           $PSQL -tAc 'ALTER DATABASE "bunker" OWNER TO "bunkerd"'
-        '';
+        '');
+
+        systemd.services.postgresql-setup.script = lib.mkIf postgresHasSetupService (lib.mkAfter ''
+          psql -tAc 'ALTER DATABASE "bunker" OWNER TO "bunkerd"'
+        '');
 
         services.bunkerd.settings = {
           database.url = "postgresql:///bunker?host=/run/postgresql";
