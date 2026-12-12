@@ -1,106 +1,60 @@
-{
-  lib,
-  pkgs,
-  config,
-  ...
-}:
+{ config, lib, pkgs, ... }:
+
 let
-  inherit (lib) types;
   cfg = config.services.bunker-proxy;
-
-  acmeCertDirectory = config.security.acme.certs.${cfg.useACMEHost}.directory;
-
-  certFile =
-    if cfg.useACMEHost != null then "${acmeCertDirectory}/fullchain.pem" else cfg.certificateFile;
-  keyFile = if cfg.useACMEHost != null then "${acmeCertDirectory}/key.pem" else cfg.keyFile;
+  acmeDir =
+    if cfg.useACMEHost != null
+    then config.security.acme.certs.${cfg.useACMEHost}.directory
+    else null;
+  certFile = if cfg.useACMEHost != null then "${acmeDir}/fullchain.pem" else cfg.certificateFile;
+  keyFile = if cfg.useACMEHost != null then "${acmeDir}/key.pem" else cfg.keyFile;
 in
 {
-  options = {
-    services.bunker-proxy = {
-      certificateFile = lib.mkOption {
-        description = ''
-          Path to the TLS certificate file (PEM, full chain) served by the
-          proxy.
+  options.services.bunker-proxy = {
+    enable = lib.mkEnableOption "the Bunker TLS proxy";
 
-          Must be set together with
-          `services.bunker-proxy.keyFile`, and is mutually exclusive with
-          `services.bunker-proxy.useACMEHost`: exactly one TLS source must
-          be configured.
+    package = lib.mkPackageOption pkgs "bunker-proxy" { };
 
-          Must not be a path in the Nix store.
-        '';
-        type = types.nullOr types.path;
-        default = null;
-        example = "<PLACEHOLDER:proxy-certificate-file>";
-      };
+    certificateFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = "TLS certificate file (PEM). Mutually exclusive with useACMEHost.";
+    };
 
-      enable = lib.mkEnableOption "the bunker-proxy, the TLS-terminating reverse proxy for bunkerd";
+    keyFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = "TLS private key file (PEM). Mutually exclusive with useACMEHost.";
+    };
 
-      keyFile = lib.mkOption {
-        description = ''
-          Path to the TLS private key file (PEM) used by the proxy.
+    listen = lib.mkOption {
+      type = lib.types.str;
+      default = "[::]:4430";
+      description = "Listen address.";
+    };
 
-          Must be set together with
-          `services.bunker-proxy.certificateFile`, and is mutually
-          exclusive with `services.bunker-proxy.useACMEHost`: exactly one
-          TLS source must be configured.
+    rateLimitBurst = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 200;
+      description = "Per-IP rate limit burst size.";
+    };
 
-          Must not be a path in the Nix store.
-        '';
-        type = types.nullOr types.path;
-        default = null;
-        example = "<PLACEHOLDER:proxy-key-file>";
-      };
+    rateLimitRps = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 100;
+      description = "Per-IP rate limit refill rate (requests per second).";
+    };
 
-      listen = lib.mkOption {
-        description = ''
-          Address the proxy listens on.
-        '';
-        type = types.str;
-        default = "[::]:4430";
-      };
+    upstream = lib.mkOption {
+      type = lib.types.str;
+      default = "127.0.0.1:8080";
+      description = "Upstream bunkerd address.";
+    };
 
-      package = lib.mkPackageOption pkgs "bunker-proxy" { };
-
-      rateLimitBurst = lib.mkOption {
-        description = ''
-          Rate limit burst capacity per client IP.
-        '';
-        type = types.ints.positive;
-        default = 200;
-      };
-
-      rateLimitRps = lib.mkOption {
-        description = ''
-          Rate limit in requests per second per client IP.
-        '';
-        type = types.ints.positive;
-        default = 100;
-      };
-
-      upstream = lib.mkOption {
-        description = ''
-          Address of the bunkerd upstream the proxy forwards to.
-        '';
-        type = types.str;
-        default = "127.0.0.1:8080";
-      };
-
-      useACMEHost = lib.mkOption {
-        description = ''
-          Name of an ACME certificate (as in
-          `security.acme.certs.<name>`) whose certificate and key the proxy
-          serves.
-
-          Mutually exclusive with
-          `services.bunker-proxy.certificateFile` and
-          `services.bunker-proxy.keyFile`: exactly one TLS source must be
-          configured.
-        '';
-        type = types.nullOr types.str;
-        default = null;
-        example = "<PLACEHOLDER:cache-host>";
-      };
+    useACMEHost = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Use certificates from the named ACME host instead of certificateFile/keyFile.";
     };
   };
 
@@ -108,97 +62,48 @@ in
     assertions = [
       {
         assertion = (cfg.certificateFile == null) == (cfg.keyFile == null);
-        message = ''
-          <option>services.bunker-proxy.certificateFile</option> and
-          <option>services.bunker-proxy.keyFile</option> must be set together, or both left unset.
-        '';
+        message = "services.bunker-proxy.certificateFile and keyFile must be set together.";
       }
       {
         assertion = (cfg.useACMEHost != null) != (cfg.certificateFile != null);
-        message = ''
-          Exactly one TLS source must be configured for <option>services.bunker-proxy</option>:
-          either <option>services.bunker-proxy.useACMEHost</option>, or both
-          <option>services.bunker-proxy.certificateFile</option> and
-          <option>services.bunker-proxy.keyFile</option> — never neither, never both.
-        '';
+        message = "Exactly one of services.bunker-proxy.useACMEHost and certificateFile/keyFile must be set.";
       }
       {
-        assertion = cfg.certificateFile == null || !lib.isStorePath cfg.certificateFile;
-        message = ''
-          <option>services.bunker-proxy.certificateFile</option> points to a path in the Nix store. The Nix store is globally readable.
-
-          You should use a quoted absolute path for TLS material.
-        '';
+        assertion = cfg.certificateFile == null
+          || !lib.hasPrefix builtins.storeDir (toString cfg.certificateFile);
+        message = "services.bunker-proxy.certificateFile must not be a Nix store path.";
       }
       {
-        assertion = cfg.keyFile == null || !lib.isStorePath cfg.keyFile;
-        message = ''
-          <option>services.bunker-proxy.keyFile</option> points to a path in the Nix store. The Nix store is globally readable.
-
-          You should use a quoted absolute path to prevent leaking secrets in the Nix store.
-        '';
+        assertion = cfg.keyFile == null
+          || !lib.hasPrefix builtins.storeDir (toString cfg.keyFile);
+        message = "services.bunker-proxy.keyFile must not be a Nix store path.";
       }
     ];
 
     systemd.services.bunker-proxy = {
+      description = "Bunker TLS proxy";
       wantedBy = [ "multi-user.target" ];
-      after =
-        [
-          "network-online.target"
-        ]
-        ++ lib.optionals config.services.bunkerd.enable [ "bunkerd.service" ]
-        ++ lib.optionals (cfg.useACMEHost != null) [ "acme-${cfg.useACMEHost}.service" ];
-      wants = [
-        "network-online.target"
-      ] ++ lib.optionals (cfg.useACMEHost != null) [ "acme-${cfg.useACMEHost}.service" ];
+      after = [ "network.target" ];
       environment = {
         BUNKER_PROXY_RATE_LIMIT_BURST = toString cfg.rateLimitBurst;
         BUNKER_PROXY_RATE_LIMIT_RPS = toString cfg.rateLimitRps;
       };
       serviceConfig = {
-        ExecStart = "${cfg.package}/bin/bunker-proxy --listen ${cfg.listen} --tls-cert ${certFile} --tls-key ${keyFile} --upstream ${cfg.upstream}";
+        ExecStart = "${lib.getExe' cfg.package "bunker-proxy"} --listen ${cfg.listen} --tls-cert ${toString certFile} --tls-key ${toString keyFile} --upstream ${cfg.upstream}";
         DynamicUser = true;
         Restart = "on-failure";
-        RestartSec = 10;
-        StateDirectory = "bunker-proxy";
-        # ACME keys are owned by the acme group; the dynamic user needs it
-        # to read the certificate directory on the ACME route.
-        SupplementaryGroups = lib.optionals (cfg.useACMEHost != null) [ "acme" ];
-        CapabilityBoundingSet = [ "" ];
-        DeviceAllow = "";
-        DevicePolicy = "closed";
-        LockPersonality = true;
-        MemoryDenyWriteExecute = true;
-        NoNewPrivileges = true;
-        PrivateDevices = true;
-        PrivateTmp = true;
-        PrivateUsers = true;
-        ProcSubset = "pid";
-        ProtectClock = true;
-        ProtectControlGroups = true;
-        ProtectHome = true;
-        ProtectHostname = true;
-        ProtectKernelLogs = true;
-        ProtectKernelModules = true;
-        ProtectKernelTunables = true;
-        ProtectProc = "invisible";
-        ProtectSystem = "strict";
-        RemoveIPC = true;
-        RestrictAddressFamilies = [
-          "AF_INET"
-          "AF_INET6"
-          "AF_UNIX"
-        ];
-        RestrictNamespaces = true;
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        SystemCallArchitectures = "native";
-        SystemCallFilter = [
-          "@system-service"
-          "~@resources"
-          "~@privileged"
-        ];
         UMask = "0077";
+        NoNewPrivileges = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        PrivateDevices = true;
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectControlGroups = true;
+        RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
+        AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
+        CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];
       };
     };
   };

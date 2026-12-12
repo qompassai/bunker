@@ -1,125 +1,86 @@
-// /qompassai/bunker/server/src/main.rs
-// Qompass AI Bunker Server Main
-// Copyright (C) 2025 Qompass AI, All rights reserved
-/////////////////////////////////////////////////////
-#![forbid(unsafe_code)]
-use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
-use tokio::join;
-use tokio::task::spawn;
-use tracing_error::ErrorLayer;
-use tracing_subscriber::prelude::*;
-use tracing_subscriber::EnvFilter;
-use bunker_server::config;
 
-/// Nix binary cache server.
+use bunker_server::config::load_config;
+
 #[derive(Debug, Parser)]
-#[clap(version, author = "Qompass AI <map@qompass.ai>")]
-#[clap(propagate_version = true)]
+#[command(name = "bunkerd", version, about = "Bunker server")]
 struct Opts {
-    /// Path to the config file.
-    #[clap(short = 'f', long)]
+    /// Path to the configuration file.
+    #[arg(short = 'f', long)]
     config: Option<PathBuf>,
 
-    /// Socket address to listen on.
-    ///
-    /// This overrides `listen` in the config.
-    #[clap(short = 'l', long)]
+    /// Listen address, overriding the configuration file.
+    #[arg(short, long)]
     listen: Option<SocketAddr>,
 
-    /// Mode to run.
-    #[clap(long, default_value = "monolithic")]
+    /// Server mode.
+    #[arg(long, value_enum, default_value_t = ServerMode::Monolithic)]
     mode: ServerMode,
 
-    /// Whether to enable tokio-console.
-    ///
-    /// The console server will listen on its default port.
-    #[clap(long)]
+    /// Enable the tokio console.
+    #[arg(long)]
     tokio_console: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum ServerMode {
-    /// Run all components.
     Monolithic,
-
-    /// Run the API server.
     ApiServer,
-
-    /// Run the garbage collector periodically.
     GarbageCollector,
-
-    /// Run the database migrations then exit.
     DbMigrations,
-
-    /// Run garbage collection then exit.
     GarbageCollectorOnce,
-
-    /// Check the configuration then exit.
     CheckConfig,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let opts = Opts::parse();
-    init_logging(opts.tokio_console);
-    dump_version();
-    let config =
-        config::load_config(opts.config.as_deref(), opts.mode == ServerMode::Monolithic).await?;
+    let build_type = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    eprintln!("Bunker Server {} ({build_type})", env!("CARGO_PKG_VERSION"));
+
+    let allow_oobe = matches!(opts.mode, ServerMode::Monolithic);
+    let config = load_config(opts.config.as_deref(), allow_oobe)?;
+
     match opts.mode {
         ServerMode::Monolithic => {
-            bunker_server::run_migrations(config.clone()).await?;
-
-            let (api_server, _) = join!(
-                bunker_server::run_api_server(opts.listen, config.clone()),
-                bunker_server::gc::run_garbage_collection(config.clone()),
-            );
-            api_server?;
+            bunker_server::run_migrations(&config).await?;
+            let config_api = config.clone();
+            let api = tokio::spawn(async move {
+                bunker_server::run_api_server(&config_api, opts.listen).await
+            });
+            let config_gc = config.clone();
+            let gc = tokio::spawn(async move {
+                let state_db = bunker_server::db::Db::open(&config_gc.database.url)?;
+                let storage = bunker_server::storage::Storage::new(&config_gc.storage).await?;
+                bunker_server::gc::run_loop(
+                    std::sync::Arc::new(config_gc),
+                    std::sync::Arc::new(state_db),
+                    std::sync::Arc::new(storage),
+                )
+                .await;
+                Ok::<(), anyhow::Error>(())
+            });
+            tokio::select! {
+                r = api => r?,
+                r = gc => r?,
+            }?;
+            Ok(())
         }
-        ServerMode::ApiServer => {
-            bunker_server::run_api_server(opts.listen, config).await?;
-        }
-        ServerMode::GarbageCollector => {
-            bunker_server::gc::run_garbage_collection(config.clone()).await;
-        }
-        ServerMode::DbMigrations => {
-            bunker_server::run_migrations(config).await?;
-        }
+        ServerMode::ApiServer => bunker_server::run_api_server(&config, opts.listen).await,
+        ServerMode::GarbageCollector => bunker_server::run_garbage_collection(&config).await,
         ServerMode::GarbageCollectorOnce => {
-            bunker_server::gc::run_garbage_collection_once(config).await?;
+            bunker_server::run_migrations(&config).await?;
+            bunker_server::run_garbage_collection_once(&config).await
         }
-        ServerMode::CheckConfig => {
-        }
+        ServerMode::DbMigrations => bunker_server::run_migrations(&config).await,
+        ServerMode::CheckConfig => Ok(()),
     }
-    Ok(())
-}
-fn init_logging(tokio_console: bool) {
-    let env_filter = EnvFilter::from_default_env();
-    let fmt_layer = tracing_subscriber::fmt::layer().with_filter(env_filter);
-    let error_layer = ErrorLayer::default();
-    let console_layer = if tokio_console {
-        let (layer, server) = console_subscriber::ConsoleLayer::new();
-        spawn(server.serve());
-        Some(layer)
-    } else {
-        None
-    };
-    tracing_subscriber::registry()
-        .with(fmt_layer)
-        .with(error_layer)
-        .with(console_layer)
-        .init();
-
-    if tokio_console {
-        eprintln!("Note: tokio-console is enabled");
-    }
-}
-fn dump_version() {
-    #[cfg(debug_assertions)]
-    eprintln!("Bunker Server {} (debug)", env!("CARGO_PKG_VERSION"));
-    #[cfg(not(debug_assertions))]
-    eprintln!("Bunker Server {} (release)", env!("CARGO_PKG_VERSION"));
 }

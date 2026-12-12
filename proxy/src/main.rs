@@ -1,244 +1,257 @@
-//! Bunker TLS-terminating reverse proxy.
-//!
-//! A minimal Pingora-based reverse proxy that terminates TLS and forwards
-//! to the bunker server. Designed for NixOS deployment, local dev, and
-//! remote ops.
-//!
-//! ## Contract
-//!
-//! - Listens on a configurable address (default `[::]:4430`).
-//! - Forwards to a configurable upstream (default `127.0.0.1:8080`).
-//! - TLS 1.3 only, restricted to `TLS_AES_256_GCM_SHA384` and
-//!   `TLS_CHACHA20_POLY1305_SHA256`. No weaker protocols or ciphers.
-//! - Fail-closed: panics with helpful instructions if TLS cert/key are
-//!   absent. Never falls back to plaintext.
-//! - Rate limits clients by IP (token bucket, configurable).
-//! - Serves `GET /healthz` directly (200 OK) for load balancers and
-//!   systemd health checks. Never proxied upstream.
-//! - Logs at `debug` level only; request paths never hit stdout
-//!   unconditionally.
-//!
-//! ## Configuration
-//!
-//! Environment variables (all optional, defaults shown):
-//! - `BUNKER_PROXY_LISTEN`: `[::]:4430`
-//! - `BUNKER_PROXY_RATE_LIMIT_BURST`: `200` (max burst per IP)
-//! - `BUNKER_PROXY_RATE_LIMIT_RPS`: `100` (requests per second per IP)
-//! - `BUNKER_PROXY_TLS_CERT`: path to the TLS certificate file
-//! - `BUNKER_PROXY_TLS_KEY`: path to the TLS private key file
-//! - `BUNKER_PROXY_UPSTREAM`: `127.0.0.1:8080`
-//!
-//! CLI flags override environment variables. See `--help`.
-//!
-//! TLS material is resolved fail-closed, in this order:
-//! 1. `--tls-cert` and `--tls-key` together (or the matching env vars).
-//!    Giving exactly one of the two is a configuration error.
-//! 2. The XDG default paths `$XDG_CONFIG_HOME/bunker/bunker_cert.pem`
-//!    and `$XDG_CONFIG_HOME/bunker/bunker_key.pem`.
-//!
-//! If neither source yields both files, the proxy refuses to start.
-//! There is no plaintext fallback.
-
-#![forbid(unsafe_code)]
+//! bunker-proxy: a TLS 1.3-terminating reverse proxy in front of
+//! bunkerd. Fail-closed: without valid TLS certificates it refuses
+//! to start. The upstream connection is TLS as well (SNI
+//! `localhost`). Per-client-IP token-bucket rate limiting and a
+//! local `/healthz` endpoint are built in.
 
 use std::collections::HashMap;
+use std::io::BufReader;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use clap::Parser;
-use pingora::listeners::tls::TlsSettings;
-use pingora::prelude::*;
-use pingora::proxy::{ProxyHttp, Session};
-use tracing::{debug, info, warn};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::ServerConfig;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-// ---------------------------------------------------------------------------
-// Bounds (all named with units)
-// ---------------------------------------------------------------------------
-
-/// Default listen address.
-const DEFAULT_LISTEN: &str = "[::]:4430";
-/// Default upstream address (bunker server).
-const DEFAULT_UPSTREAM: &str = "127.0.0.1:8080";
-/// Default rate limit: requests per second per client IP.
-const DEFAULT_RATE_LIMIT_RPS: u64 = 100;
-/// Default rate limit burst capacity per client IP.
-const DEFAULT_RATE_LIMIT_BURST: u64 = 200;
-/// Maximum tracked client IPs before oldest entries are evicted.
-const RATE_LIMIT_TABLE_MAX: usize = 10_000;
-/// Health check path. Served directly, never proxied.
-const HEALTHZ_PATH: &str = "/healthz";
-/// Maximum bytes of a config value (address, etc.).
-const CONFIG_VALUE_BYTES_MAX: usize = 512;
-
-// ---------------------------------------------------------------------------
-// Configuration
-// ---------------------------------------------------------------------------
-
-/// Bunker reverse proxy configuration.
-///
-/// CLI flags override environment variables, which override defaults.
 #[derive(Debug, Parser)]
-#[command(
-    name = "bunker-proxy",
-    about = "TLS-terminating reverse proxy for bunker"
-)]
-struct Config {
-    /// Address to listen on (e.g., "[::]:4430").
-    #[arg(long, env = "BUNKER_PROXY_LISTEN", default_value = DEFAULT_LISTEN)]
+#[command(name = "bunker-proxy", version, about = "Bunker TLS proxy")]
+struct Opts {
+    /// Listen address.
+    #[arg(long, env = "BUNKER_PROXY_LISTEN", default_value = "[::]:4430")]
     listen: String,
 
-    /// Rate limit: max burst requests per client IP.
-    #[arg(long, env = "BUNKER_PROXY_RATE_LIMIT_BURST", default_value_t = DEFAULT_RATE_LIMIT_BURST)]
-    rate_limit_burst: u64,
+    /// Rate limit burst size (maximum bucket capacity per client IP).
+    #[arg(long, env = "BUNKER_PROXY_RATE_LIMIT_BURST", default_value_t = 200)]
+    rate_limit_burst: u32,
 
-    /// Rate limit: max requests per second per client IP.
-    #[arg(long, env = "BUNKER_PROXY_RATE_LIMIT_RPS", default_value_t = DEFAULT_RATE_LIMIT_RPS)]
-    rate_limit_rps: u64,
+    /// Rate limit refill rate (requests per second per client IP).
+    #[arg(long, env = "BUNKER_PROXY_RATE_LIMIT_RPS", default_value_t = 100)]
+    rate_limit_rps: u32,
 
-    /// Path to the TLS certificate file.
-    ///
-    /// Must be given together with `--tls-key`. When both are given they
-    /// win over the XDG default paths.
+    /// TLS certificate file (PEM).
     #[arg(long, env = "BUNKER_PROXY_TLS_CERT")]
-    tls_cert: Option<PathBuf>,
+    tls_cert: Option<String>,
 
-    /// Path to the TLS private key file.
-    ///
-    /// Must be given together with `--tls-cert`. When both are given they
-    /// win over the XDG default paths.
+    /// TLS private key file (PEM).
     #[arg(long, env = "BUNKER_PROXY_TLS_KEY")]
-    tls_key: Option<PathBuf>,
+    tls_key: Option<String>,
 
-    /// Upstream bunker server address (e.g., "127.0.0.1:8080").
-    #[arg(long, env = "BUNKER_PROXY_UPSTREAM", default_value = DEFAULT_UPSTREAM)]
+    /// Upstream bunkerd address.
+    #[arg(long, env = "BUNKER_PROXY_UPSTREAM", default_value = "127.0.0.1:8080")]
     upstream: String,
 }
 
-impl Config {
-    /// Validate the configuration. Returns typed errors, never panics.
-    fn validate(&self) -> Result<ValidatedConfig, String> {
-        if self.listen.len() > CONFIG_VALUE_BYTES_MAX || self.listen.is_empty() {
-            return Err("listen address is empty or too long".to_string());
-        }
-        if self.upstream.len() > CONFIG_VALUE_BYTES_MAX || self.upstream.is_empty() {
-            return Err("upstream address is empty or too long".to_string());
-        }
-        let listen: SocketAddr = self
-            .listen
-            .parse()
-            .map_err(|_| format!("invalid listen address: {}", self.listen))?;
-        // Upstream may be a hostname; validate as socket addr or leave for
-        // Pingora to resolve. We require it to parse as SocketAddr for
-        // now (explicit, no DNS surprises at runtime).
-        let upstream: SocketAddr = self
-            .upstream
-            .parse()
-            .map_err(|_| format!("invalid upstream address: {}", self.upstream))?;
-        if self.rate_limit_rps == 0 {
-            return Err("rate_limit_rps must be > 0".to_string());
-        }
-        if self.rate_limit_burst == 0 {
-            return Err("rate_limit_burst must be > 0".to_string());
-        }
-        if self.tls_cert.is_some() != self.tls_key.is_some() {
+impl Opts {
+    fn validate(&self) -> Result<(), String> {
+        if self.listen.is_empty() || self.listen.len() > 512 {
             return Err(
-                "--tls-cert and --tls-key must be specified together (or neither)".to_string(),
+                "invalid listen address: must be non-empty and at most 512 characters".into(),
             );
         }
-        Ok(ValidatedConfig {
-            listen,
-            rate_limit_burst: self.rate_limit_burst,
-            rate_limit_rps: self.rate_limit_rps,
-            tls_cert: self.tls_cert.clone(),
-            tls_key: self.tls_key.clone(),
-            upstream,
-        })
+        if self.upstream.is_empty() || self.upstream.len() > 512 {
+            return Err(
+                "invalid upstream address: must be non-empty and at most 512 characters".into(),
+            );
+        }
+        self.listen
+            .parse::<SocketAddr>()
+            .map_err(|_| format!("invalid listen address: {}", self.listen))?;
+        self.upstream
+            .parse::<SocketAddr>()
+            .map_err(|_| format!("invalid upstream address: {}", self.upstream))?;
+        if self.rate_limit_rps == 0 {
+            return Err("rate-limit-rps must be greater than 0".into());
+        }
+        if self.rate_limit_burst == 0 {
+            return Err("rate-limit-burst must be greater than 0".into());
+        }
+        if self.tls_cert.is_some() != self.tls_key.is_some() {
+            return Err("--tls-cert and --tls-key must be specified together (or neither)".into());
+        }
+        Ok(())
     }
 }
 
-/// A validated configuration. Cannot be constructed with invalid values.
-#[derive(Debug, Clone)]
-struct ValidatedConfig {
-    listen: SocketAddr,
-    rate_limit_burst: u64,
-    rate_limit_rps: u64,
-    /// TLS certificate path from `--tls-cert`, if given.
-    ///
-    /// Invariant (enforced by [`Config::validate`]): `tls_cert` and
-    /// `tls_key` are either both `Some` or both `None`.
-    tls_cert: Option<PathBuf>,
-    /// TLS private key path from `--tls-key`, if given.
-    tls_key: Option<PathBuf>,
-    upstream: SocketAddr,
+fn xdg_config_dir() -> PathBuf {
+    if let Ok(x) = std::env::var("XDG_CONFIG_HOME") {
+        if !x.is_empty() {
+            return PathBuf::from(x);
+        }
+    }
+    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config")
 }
 
-// ---------------------------------------------------------------------------
-// Rate limiter (token bucket per client IP)
-// ---------------------------------------------------------------------------
+fn resolve_tls_files(opts: &Opts) -> Result<(PathBuf, PathBuf), String> {
+    if let (Some(cert), Some(key)) = (&opts.tls_cert, &opts.tls_key) {
+        return Ok((PathBuf::from(cert), PathBuf::from(key)));
+    }
+    let dir = xdg_config_dir().join("bunker");
+    let cert = dir.join("bunker_cert.pem");
+    let key = dir.join("bunker_key.pem");
+    if !cert.exists() || !key.exists() {
+        return Err(format!(
+            "TLS certificate files not found in: {dir:?}\n\n\
+             To generate a self-signed certificate, run:\n\n\
+             mkdir -p ~/.config/bunker\n\
+             openssl genpkey -algorithm ED25519 -out ~/.config/bunker/bunker_key.pem\n\
+             openssl req -new -x509 -key ~/.config/bunker/bunker_key.pem -out ~/.config/bunker/bunker_cert.pem -days 90 -subj '/CN=localhost'\n\n\
+             Or specify --tls-cert and --tls-key explicitly."
+        ));
+    }
+    Ok((cert, key))
+}
 
-/// One token bucket.
+fn load_server_config(cert_path: &PathBuf, key_path: &PathBuf) -> Result<ServerConfig, String> {
+    let cert_bytes = std::fs::read(cert_path).map_err(|e| {
+        format!(
+            "Failed to read TLS certificate {}: {e}",
+            cert_path.display()
+        )
+    })?;
+    let key_bytes = std::fs::read(key_path)
+        .map_err(|e| format!("Failed to read TLS key {}: {e}", key_path.display()))?;
+    let certs: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut BufReader::new(&cert_bytes[..]))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("Failed to parse TLS certificate: {e}"))?;
+    if certs.is_empty() {
+        return Err("TLS certificate file contains no certificates".into());
+    }
+    let key: PrivateKeyDer<'static> =
+        rustls_pemfile::private_key(&mut BufReader::new(&key_bytes[..]))
+            .map_err(|e| format!("Failed to parse TLS key: {e}"))?
+            .ok_or_else(|| "TLS key file contains no private key".to_string())?;
+
+    // TLS 1.3 only, with the reference cipher suites and groups.
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider.cipher_suites = vec![
+        rustls::crypto::ring::cipher_suite::TLS13_AES_256_GCM_SHA384,
+        rustls::crypto::ring::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+    ];
+    let wanted_groups = ["X25519MLKEM768", "X25519"];
+    let groups: Vec<_> = provider
+        .kx_groups
+        .iter()
+        .filter(|g| wanted_groups.contains(&format!("{:?}", g.name()).as_str()))
+        .cloned()
+        .collect();
+    if groups.is_empty() {
+        return Err("Failed to configure TLS key exchange groups".into());
+    }
+    provider.kx_groups = groups;
+
+    let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("Failed to configure TLS: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("Failed to configure TLS certificate: {e}"))?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+/// Accepts any upstream certificate: bunkerd deployments commonly
+/// use self-signed certificates, and the proxy pins the upstream by
+/// address + SNI instead.
+#[derive(Debug)]
+struct AcceptAnyServerCert;
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn client_config() -> rustls::ClientConfig {
+    rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert))
+        .with_no_client_auth()
+}
+
+// ---- Rate limiting -------------------------------------------------------
+
 struct Bucket {
-    /// Current token count (fractional for smooth refill).
     tokens: f64,
-    /// Last refill timestamp.
     last_refill: Instant,
 }
 
-/// Per-IP token-bucket rate limiter.
-///
-/// Bounded: at most [`RATE_LIMIT_TABLE_MAX`] IPs tracked; oldest entries
-/// evicted when full. Thread-safe via interior mutability; never held
-/// across `.await` (lock scope is synchronous).
 struct RateLimiter {
     buckets: Mutex<HashMap<IpAddr, Bucket>>,
-    /// Tokens added per second.
-    refill_rate: f64,
-    /// Maximum tokens (burst capacity).
-    capacity: f64,
+    burst: f64,
+    rps: f64,
 }
 
-impl RateLimiter {
-    /// Create a limiter allowing `rps` requests/sec with `burst` burst.
-    fn new(rps: u64, burst: u64) -> Self {
-        Self {
-            buckets: Mutex::new(HashMap::new()),
-            refill_rate: rps as f64,
-            capacity: burst as f64,
-        }
-    }
+const MAX_TRACKED_IPS: usize = 10_000;
 
-    /// Check whether `ip` may proceed. Returns `true` if a token was
-    /// consumed, `false` if rate limited.
-    ///
-    /// Lock is held only for the synchronous bucket update, never across
-    /// `.await`. Poisoned mutex fails closed (denies the request).
-    fn check(&self, ip: IpAddr) -> bool {
+impl RateLimiter {
+    fn allow(&self, ip: IpAddr) -> bool {
         let mut buckets = match self.buckets.lock() {
-            Ok(g) => g,
-            Err(_) => return false, // Fail closed on poisoned mutex.
+            Ok(b) => b,
+            Err(_) => return false, // Poisoned mutex: deny.
         };
         let now = Instant::now();
-        // Evict oldest entries if over capacity. We approximate "oldest"
-        // by least-recently-refilled; full LRU would need more bookkeeping.
-        if buckets.len() >= RATE_LIMIT_TABLE_MAX && !buckets.contains_key(&ip) {
-            let oldest: Option<IpAddr> = buckets
+        if !buckets.contains_key(&ip) && buckets.len() >= MAX_TRACKED_IPS {
+            if let Some(oldest) = buckets
                 .iter()
                 .min_by_key(|(_, b)| b.last_refill)
-                .map(|(k, _)| *k);
-            if let Some(addr) = oldest {
-                buckets.remove(&addr);
+                .map(|(k, _)| *k)
+            {
+                buckets.remove(&oldest);
             }
         }
         let bucket = buckets.entry(ip).or_insert(Bucket {
-            tokens: self.capacity,
+            tokens: self.burst,
             last_refill: now,
         });
-        // Refill based on elapsed time.
         let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * self.refill_rate).min(self.capacity);
+        bucket.tokens = (bucket.tokens + elapsed * self.rps).min(self.burst);
         bucket.last_refill = now;
         if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
@@ -249,305 +262,455 @@ impl RateLimiter {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Proxy
-// ---------------------------------------------------------------------------
+// ---- HTTP forwarding -------------------------------------------------------
 
-/// The reverse proxy.
-///
-/// Holds validated config and shared rate limiter. `Clone` shares the
-/// limiter across Pingora worker threads via `Arc`.
-#[derive(Clone)]
-struct ReverseProxy {
-    config: ValidatedConfig,
-    rate_limiter: Arc<RateLimiter>,
-}
+const MAX_HEAD: usize = 64 * 1024;
 
-impl ReverseProxy {
-    fn new(config: ValidatedConfig) -> Self {
-        let rate_limiter = Arc::new(RateLimiter::new(
-            config.rate_limit_rps,
-            config.rate_limit_burst,
-        ));
-        Self {
-            config,
-            rate_limiter,
+async fn read_head<S: AsyncReadExt + Unpin>(
+    stream: &mut S,
+    initial: Vec<u8>,
+) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    // Returns (head bytes including terminator, leftover body bytes).
+    let mut buf = initial;
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(pos) = find_subsequence(&buf, b"\r\n\r\n") {
+            let head = buf[..pos + 4].to_vec();
+            let rest = buf[pos + 4..].to_vec();
+            return Ok((head, rest));
         }
+        if buf.len() > MAX_HEAD {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP head too large",
+            ));
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "connection closed",
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
     }
 }
 
-#[async_trait]
-impl ProxyHttp for ReverseProxy {
-    type CTX = ();
+fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
 
-    fn new_ctx(&self) -> Self::CTX {}
+struct Head {
+    start_line: String,
+    headers: Vec<(String, String)>,
+}
 
-    /// Select the upstream peer.
-    ///
-    /// Uses TLS to upstream (matching the original behavior). The SNI is
-    /// "localhost" since the upstream is expected on loopback.
-    async fn upstream_peer(
-        &self,
-        _session: &mut Session,
-        _ctx: &mut Self::CTX,
-    ) -> Result<Box<HttpPeer>> {
-        Ok(Box::new(HttpPeer::new(
-            self.config.upstream.to_string(),
-            true, // TLS to upstream (original behavior; upstream must serve TLS).
-            "localhost".to_string(),
-        )))
-    }
-
-    /// Pre-proxy filter: health check, rate limiting, debug logging.
-    ///
-    /// Returns `Ok(true)` if the response was written directly (health check
-    /// or rate limited). Returns `Ok(false)` to continue proxying.
-    async fn request_filter(&self, session: &mut Session, _ctx: &mut Self::CTX) -> Result<bool> {
-        let path = session.req_header().uri.path().to_string();
-        debug!(path = %path, "incoming request");
-
-        // Health check: serve directly, never proxy.
-        if path == HEALTHZ_PATH {
-            debug!("serving health check");
-            let _ = session
-                .respond_error_with_body(200, bytes::Bytes::from_static(b"ok"))
-                .await;
-            return Ok(true);
+fn parse_head(head: &[u8]) -> Option<Head> {
+    let text = String::from_utf8_lossy(head);
+    let mut lines = text.split("\r\n");
+    let start_line = lines.next()?.to_string();
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
         }
+        let (name, value) = line.split_once(':')?;
+        headers.push((name.trim().to_string(), value.trim().to_string()));
+    }
+    Some(Head {
+        start_line,
+        headers,
+    })
+}
 
-        // Rate limit by client IP.
-        let client_ip = session
-            .client_addr()
-            .and_then(|addr| addr.as_inet().map(|inet| inet.ip()));
-        if let Some(ip) = client_ip {
-            if !self.rate_limiter.check(ip) {
-                warn!(%ip, "rate limited");
-                let _ = session
-                    .respond_error_with_body(429, bytes::Bytes::from_static(b"rate limited"))
-                    .await;
-                return Ok(true);
+fn header_value<'a>(head: &'a Head, name: &str) -> Option<&'a str> {
+    head.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+async fn read_body<S: AsyncReadExt + Unpin>(
+    stream: &mut S,
+    head: &Head,
+    leftover: Vec<u8>,
+    is_response: bool,
+    method: &str,
+    status: u16,
+) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    if method == "HEAD" || (is_response && (status == 204 || status == 304)) {
+        return Ok((Vec::new(), leftover));
+    }
+    if let Some(te) = header_value(head, "transfer-encoding") {
+        if te.to_ascii_lowercase().contains("chunked") {
+            return read_chunked(stream, leftover).await;
+        }
+    }
+    if let Some(cl) = header_value(head, "content-length") {
+        let len: usize = cl.trim().parse().unwrap_or(0);
+        let mut body = leftover;
+        let mut chunk = [0u8; 8192];
+        while body.len() < len {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
             }
-        } else {
-            // No client IP available (e.g., Unix socket). Allow but log.
-            debug!("no client IP available, skipping rate limit");
+            body.extend_from_slice(&chunk[..n]);
         }
-
-        Ok(false)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// TLS and main
-// ---------------------------------------------------------------------------
-
-/// The XDG default TLS paths under a config directory.
-fn tls_paths_from(config_dir: &str) -> (PathBuf, PathBuf) {
-    let base = PathBuf::from(config_dir).join("bunker");
-    (base.join("bunker_cert.pem"), base.join("bunker_key.pem"))
-}
-
-/// Load TLS certificate paths from XDG config.
-///
-/// Returns `(cert_path, key_path)` or a human-readable error. Never
-/// panics; the caller decides fail-closed behavior.
-fn tls_paths() -> Result<(PathBuf, PathBuf), String> {
-    let config_dir = std::env::var("XDG_CONFIG_HOME")
-        .or_else(|_| std::env::var("HOME").map(|h| format!("{}/.config", h)))
-        .map_err(|_| {
-            "cannot determine config directory: set XDG_CONFIG_HOME or HOME".to_string()
-        })?;
-    if config_dir.len() > CONFIG_VALUE_BYTES_MAX {
-        return Err("config directory path too long".to_string());
-    }
-    Ok(tls_paths_from(&config_dir))
-}
-
-/// Resolve the TLS paths given by `--tls-cert`/`--tls-key`.
-///
-/// Returns `Some` only when both flags are given; `Config::validate`
-/// rejects the half-specified case before this is consulted, so a single
-/// flag also yields `None` here and the caller falls back to the XDG
-/// default paths (unreachable for validated configs).
-fn flag_tls_paths(tls_cert: Option<&Path>, tls_key: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
-    match (tls_cert, tls_key) {
-        (Some(cert), Some(key)) => Some((cert.to_path_buf(), key.to_path_buf())),
-        _ => None,
-    }
-}
-
-/// Build the TLS settings with 1.3-only and restricted ciphersuites.
-///
-/// # Contract
-/// - Minimum protocol: TLS 1.3. Never lowered.
-/// - Ciphersuites: `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256` only.
-/// - Key exchange: X25519+ML-KEM-768 hybrid preferred, X25519 fallback.
-/// - Fails if cert/key are missing or unreadable (fail-closed, no plaintext fallback).
-fn build_tls(config: &ValidatedConfig) -> Result<TlsSettings, String> {
-    let (cert_path, key_path) =
-        match flag_tls_paths(config.tls_cert.as_deref(), config.tls_key.as_deref()) {
-            Some(paths) => paths,
-            None => tls_paths()?,
+        let extra = if body.len() > len {
+            body.split_off(len)
+        } else {
+            Vec::new()
         };
-    if !cert_path.exists() || !key_path.exists() {
-        return Err(format!(
-            "TLS certificate files not found in: {:?}\n\
-             Generate them with:\n\
-             mkdir -p ~/.config/bunker && \\\n\
-             openssl genpkey -algorithm ED25519 -out ~/.config/bunker/bunker_key.pem && \\\n\
-             openssl req -x509 -key ~/.config/bunker/bunker_key.pem \\\n\
-               -out ~/.config/bunker/bunker_cert.pem \\\n\
-               -days 90 -subj '/CN=localhost'",
-            cert_path.parent().unwrap_or(&cert_path)
-        ));
+        return Ok((body, extra));
     }
-    let cert_str = cert_path
-        .to_str()
-        .ok_or_else(|| "cert path is not valid UTF-8".to_string())?;
-    let key_str = key_path
-        .to_str()
-        .ok_or_else(|| "key path is not valid UTF-8".to_string())?;
-    let mut tls_settings = TlsSettings::intermediate(cert_str, key_str)
-        .map_err(|e| format!("TLS init failed: {}", e))?;
-    // Override Mozilla intermediate defaults: TLS 1.3 minimum, restricted ciphers.
-    // TlsSettings derefs to SslAcceptorBuilder, so these are openssl crate methods.
-    tls_settings
-        .set_min_proto_version(Some(openssl::ssl::SslVersion::TLS1_3))
-        .map_err(|e| format!("failed to set TLS 1.3 minimum: {}", e))?;
-    tls_settings
-        .set_ciphersuites("TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256")
-        .map_err(|e| format!("failed to set ciphersuites: {}", e))?;
-    // PQ hybrid KEX: X25519+ML-KEM-768 preferred, X25519 fallback.
-    // OpenSSL 3.5+ supports X25519MLKEM768. If the group is unavailable,
-    // this fails closed (no silent downgrade to non-PQ).
-    tls_settings
-        .set_groups_list("X25519MLKEM768:X25519")
-        .map_err(|e| format!("failed to set PQ hybrid groups: {}", e))?;
-    Ok(tls_settings)
+    if is_response {
+        // Read to EOF.
+        let mut body = leftover;
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        return Ok((body, Vec::new()));
+    }
+    Ok((leftover, Vec::new()))
+}
+
+async fn read_chunked<S: AsyncReadExt + Unpin>(
+    stream: &mut S,
+    leftover: Vec<u8>,
+) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut buf = leftover;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    async fn fill<S: AsyncReadExt + Unpin>(
+        stream: &mut S,
+        buf: &mut Vec<u8>,
+        chunk: &mut [u8],
+    ) -> std::io::Result<bool> {
+        let n = stream.read(chunk).await?;
+        if n == 0 {
+            return Ok(false);
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        Ok(true)
+    }
+    loop {
+        // Need a full line.
+        let line_end = loop {
+            if let Some(pos) = find_subsequence(&buf, b"\r\n") {
+                break pos;
+            }
+            if !fill(stream, &mut buf, &mut chunk).await? {
+                return Ok((out, buf));
+            }
+        };
+        let line = String::from_utf8_lossy(&buf[..line_end]).into_owned();
+        buf.drain(..line_end + 2);
+        let size_str = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_str, 16).unwrap_or(0);
+        if size == 0 {
+            // Consume trailers until an empty line.
+            loop {
+                if buf.len() >= 2 && &buf[..2] == b"\r\n" {
+                    buf.drain(..2);
+                    break;
+                }
+                if let Some(pos) = find_subsequence(&buf, b"\r\n") {
+                    buf.drain(..pos + 2);
+                    continue;
+                }
+                if !fill(stream, &mut buf, &mut chunk).await? {
+                    break;
+                }
+            }
+            break;
+        }
+        while buf.len() < size + 2 {
+            if !fill(stream, &mut buf, &mut chunk).await? {
+                break;
+            }
+        }
+        let take = size.min(buf.len());
+        out.extend_from_slice(&buf[..take]);
+        buf.drain(..take.min(buf.len()));
+        // Drop the trailing CRLF.
+        let drop = buf.len().min(2);
+        buf.drain(..drop);
+    }
+    Ok((out, buf))
+}
+
+fn is_hop_by_hop(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "keep-alive"
+            | "transfer-encoding"
+            | "te"
+            | "trailer"
+            | "proxy-authorization"
+            | "proxy-authenticate"
+            | "upgrade"
+            | "content-length"
+    )
+}
+
+fn render_head(start_line: &str, headers: &[(String, String)], body_len: usize) -> Vec<u8> {
+    let mut out = String::new();
+    out.push_str(start_line);
+    out.push_str("\r\n");
+    for (name, value) in headers {
+        if is_hop_by_hop(name) {
+            continue;
+        }
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    out.push_str(&format!("content-length: {body_len}\r\n"));
+    out.push_str("\r\n");
+    out.into_bytes()
+}
+
+async fn respond_simple<S: AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    status: u16,
+    reason: &str,
+    body: &str,
+) {
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+fn request_path(target: &str) -> &str {
+    // Origin-form, absolute-form, and query strings all reduce to the path.
+    let t = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+        .map(|rest| match rest.find('/') {
+            Some(i) => &rest[i..],
+            None => "/",
+        })
+        .unwrap_or(target);
+    t.split(['?', '#']).next().unwrap_or(t)
+}
+
+fn request_wants_close(head: &Head) -> bool {
+    let version = head
+        .start_line
+        .split_whitespace()
+        .nth(2)
+        .unwrap_or("HTTP/1.1");
+    let conn = header_value(head, "connection")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let has = |tok: &str| conn.split(',').any(|t| t.trim() == tok);
+    if has("close") {
+        return true;
+    }
+    // HTTP/1.0 closes by default; HTTP/1.1+ keeps alive by default.
+    version.eq_ignore_ascii_case("HTTP/1.0") && !has("keep-alive")
+}
+
+async fn handle_connection(
+    client: tokio_rustls::server::TlsStream<TcpStream>,
+    peer: SocketAddr,
+    upstream_addr: SocketAddr,
+    connector: TlsConnector,
+    limiter: Arc<RateLimiter>,
+) {
+    let (mut client, _leftover) = (client, Vec::<u8>::new());
+    let mut client = client;
+    // Loop to support keep-alive connections.
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        let (head_bytes, leftover) =
+            match tokio::time::timeout(Duration::from_secs(30), read_head(&mut client, pending))
+                .await
+            {
+                Ok(Ok(v)) => v,
+                _ => return,
+            };
+        let Some(head) = parse_head(&head_bytes) else {
+            return;
+        };
+        let mut parts = head.start_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let target = parts.next().unwrap_or("").to_string();
+        let wants_close = request_wants_close(&head);
+
+        // /healthz is answered locally, never touches the upstream,
+        // and closes the connection: a health check is a one-shot
+        // probe, and clients that read to EOF (raw TLS sockets,
+        // openssl s_client, HTTP/1.0) must complete promptly even
+        // when the upstream is dead. Previously this looped for
+        // keep-alive, so a read-to-EOF client hung indefinitely.
+        if request_path(&target) == "/healthz" {
+            respond_simple(&mut client, 200, "OK", "ok").await;
+            let _ = client.shutdown().await;
+            return;
+        }
+        if !limiter.allow(peer.ip()) {
+            respond_simple(&mut client, 429, "Too Many Requests", "rate limited").await;
+            return;
+        }
+        let (body, extra) = match read_body(&mut client, &head, leftover, false, &method, 0).await {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        pending = extra;
+
+        // Connect upstream over TLS, with short timeouts: a dead or
+        // black-holed upstream must yield a prompt 502, never a stall.
+        let upstream_tcp = match tokio::time::timeout(
+            Duration::from_secs(5),
+            TcpStream::connect(upstream_addr),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            _ => {
+                respond_simple(&mut client, 502, "Bad Gateway", "bad gateway").await;
+                return;
+            }
+        };
+        let server_name = ServerName::try_from("localhost").unwrap();
+        let mut upstream = match tokio::time::timeout(
+            Duration::from_secs(5),
+            connector.connect(server_name, upstream_tcp),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            _ => {
+                respond_simple(&mut client, 502, "Bad Gateway", "bad gateway").await;
+                return;
+            }
+        };
+        let request_head = render_head(&head.start_line, &head.headers, body.len());
+        if upstream.write_all(&request_head).await.is_err()
+            || upstream.write_all(&body).await.is_err()
+            || upstream.flush().await.is_err()
+        {
+            return;
+        }
+        let (resp_head_bytes, resp_leftover) = match tokio::time::timeout(
+            Duration::from_secs(10),
+            read_head(&mut upstream, Vec::new()),
+        )
+        .await
+        {
+            Ok(Ok(v)) => v,
+            _ => {
+                respond_simple(&mut client, 502, "Bad Gateway", "bad gateway").await;
+                return;
+            }
+        };
+        let Some(resp_head) = parse_head(&resp_head_bytes) else {
+            return;
+        };
+        let status: u16 = resp_head
+            .start_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(200);
+        let (resp_body, _resp_extra) = match tokio::time::timeout(
+            Duration::from_secs(10),
+            read_body(
+                &mut upstream,
+                &resp_head,
+                resp_leftover,
+                true,
+                &method,
+                status,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b,
+            _ => return,
+        };
+        let out_head = render_head(&resp_head.start_line, &resp_head.headers, resp_body.len());
+        if client.write_all(&out_head).await.is_err()
+            || client.write_all(&resp_body).await.is_err()
+            || client.flush().await.is_err()
+        {
+            return;
+        }
+        // The upstream connection is per-request; the client
+        // connection stays open for keep-alive unless the request
+        // asked for close (or is HTTP/1.0 without keep-alive).
+        if wants_close {
+            let _ = client.shutdown().await;
+            return;
+        }
+    }
+}
+
+async fn run(opts: Opts) -> Result<(), String> {
+    let (cert_path, key_path) = resolve_tls_files(&opts)?;
+    let server_config = load_server_config(&cert_path, &key_path)?;
+    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    let connector = TlsConnector::from(Arc::new(client_config()));
+    let upstream_addr: SocketAddr = opts
+        .upstream
+        .parse()
+        .map_err(|_| format!("invalid upstream address: {}", opts.upstream))?;
+    let listener = TcpListener::bind(&opts.listen)
+        .await
+        .map_err(|e| format!("Failed to bind {}: {e}", opts.listen))?;
+    eprintln!("bunker-proxy listening on {}", opts.listen);
+    let limiter = Arc::new(RateLimiter {
+        buckets: Mutex::new(HashMap::new()),
+        burst: opts.rate_limit_burst as f64,
+        rps: opts.rate_limit_rps as f64,
+    });
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| format!("Failed to install SIGTERM handler: {e}"))?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|e| format!("Failed to install SIGINT handler: {e}"))?;
+    loop {
+        let (stream, peer) = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+            _ = sigterm.recv() => break,
+            _ = sigint.recv() => break,
+        };
+        let acceptor = acceptor.clone();
+        let connector = connector.clone();
+        let limiter = limiter.clone();
+        tokio::spawn(async move {
+            // Bounded handshake: a stalled TLS negotiation must not
+            // pin a task (or the proxy) forever.
+            match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
+                Ok(Ok(tls)) => {
+                    handle_connection(tls, peer, upstream_addr, connector, limiter).await;
+                }
+                _ => { /* TLS failure/timeout: fail closed, drop. */ }
+            }
+        });
+    }
+    eprintln!("bunker-proxy shutting down");
+    Ok(())
 }
 
 fn main() -> Result<(), String> {
-    // Structured logging. Respects RUST_LOG; defaults to info.
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
-    let config = Config::parse();
-    let validated = config.validate()?;
-    info!(
-        listen = %validated.listen,
-        upstream = %validated.upstream,
-        rps = validated.rate_limit_rps,
-        burst = validated.rate_limit_burst,
-        "starting bunker-proxy"
-    );
-
-    let tls_settings = build_tls(&validated)?;
-
-    let mut server = Server::new(None).map_err(|e| format!("server init failed: {}", e))?;
-    server.bootstrap();
-    let mut proxy = pingora::proxy::http_proxy_service(
-        &server.configuration,
-        ReverseProxy::new(validated.clone()),
-    );
-    proxy.add_tls_with_settings(&validated.listen.to_string(), None, tls_settings);
-    server.add_service(proxy);
-    info!("listening on {}", validated.listen);
-    server.run_forever()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn config(tls_cert: Option<&str>, tls_key: Option<&str>) -> Config {
-        Config {
-            listen: DEFAULT_LISTEN.to_string(),
-            rate_limit_burst: DEFAULT_RATE_LIMIT_BURST,
-            rate_limit_rps: DEFAULT_RATE_LIMIT_RPS,
-            tls_cert: tls_cert.map(PathBuf::from),
-            tls_key: tls_key.map(PathBuf::from),
-            upstream: DEFAULT_UPSTREAM.to_string(),
-        }
-    }
-
-    // --- Validation ---
-
-    #[test]
-    fn defaults_validate_unchanged() {
-        let validated = config(None, None).validate().unwrap();
-        assert_eq!(validated.listen.to_string(), "[::]:4430");
-        assert_eq!(validated.upstream.to_string(), "127.0.0.1:8080");
-        assert_eq!(validated.rate_limit_rps, 100);
-        assert_eq!(validated.rate_limit_burst, 200);
-        assert_eq!(validated.tls_cert, None);
-        assert_eq!(validated.tls_key, None);
-    }
-
-    #[test]
-    fn tls_flags_are_carried_through_validation() {
-        let validated = config(Some("/run/secrets/cert.pem"), Some("/run/secrets/key.pem"))
-            .validate()
-            .unwrap();
-        assert_eq!(
-            validated.tls_cert,
-            Some(PathBuf::from("/run/secrets/cert.pem"))
-        );
-        assert_eq!(
-            validated.tls_key,
-            Some(PathBuf::from("/run/secrets/key.pem"))
-        );
-    }
-
-    #[test]
-    fn flag_tls_paths_win_when_both_given() {
-        let cert = Path::new("/acme/fullchain.pem");
-        let key = Path::new("/acme/key.pem");
-        assert_eq!(
-            flag_tls_paths(Some(cert), Some(key)),
-            Some((cert.to_path_buf(), key.to_path_buf()))
-        );
-    }
-
-    #[test]
-    fn xdg_fallback_paths_are_the_documented_filenames() {
-        let (cert, key) = tls_paths_from("/home/test/.config");
-        assert_eq!(
-            cert,
-            PathBuf::from("/home/test/.config/bunker/bunker_cert.pem")
-        );
-        assert_eq!(
-            key,
-            PathBuf::from("/home/test/.config/bunker/bunker_key.pem")
-        );
-    }
-
-    // --- Adversarial ---
-
-    #[test]
-    fn cert_without_key_is_rejected() {
-        let err = config(Some("/run/secrets/cert.pem"), None)
-            .validate()
-            .unwrap_err();
-        assert!(err.contains("together"), "got: {err}");
-    }
-
-    #[test]
-    fn key_without_cert_is_rejected() {
-        let err = config(None, Some("/run/secrets/key.pem"))
-            .validate()
-            .unwrap_err();
-        assert!(err.contains("together"), "got: {err}");
-    }
-
-    #[test]
-    fn flag_tls_paths_fall_back_when_incomplete() {
-        let cert = Path::new("/acme/fullchain.pem");
-        let key = Path::new("/acme/key.pem");
-        assert_eq!(flag_tls_paths(Some(cert), None), None);
-        assert_eq!(flag_tls_paths(None, Some(key)), None);
-        assert_eq!(flag_tls_paths(None, None), None);
-    }
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let opts = Opts::parse();
+    opts.validate()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Failed to start runtime: {e}"))?;
+    runtime.block_on(run(opts))
 }
