@@ -447,7 +447,7 @@ impl Default for BunkerMcp {
 impl ServerHandler for BunkerMcp {
     fn get_info(&self) -> InitializeResult {
         let mut server_info = Implementation::default();
-        server_info.name = "bunker-mcp".to_string();
+        server_info.name = "bunker".to_string();
         server_info.version = env!("CARGO_PKG_VERSION").to_string();
         let mut info = InitializeResult::default();
         info.protocol_version = ProtocolVersion::V_2026_07_28;
