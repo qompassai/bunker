@@ -46,7 +46,7 @@
 
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, Stdin, Stdout,
     WriteHalf,
@@ -61,6 +61,7 @@ const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
 const METHOD_NOT_FOUND: i32 = -32601;
+const INVALID_PARAMS: i32 = -32602;
 const UNSUPPORTED_PROTOCOL_VERSION: i32 = -32022;
 
 /// Stdout shared by the guard (its own error frames) and the pump
@@ -190,6 +191,14 @@ fn classify(line: &[u8]) -> Action {
             }
         }
         "tools/call" => Action::Forward(normalize_call(value)),
+        "tasks/get" | "tasks/cancel" => match validate_task_ref(object, method) {
+            Ok(()) => Action::Forward(normalize_params(value)),
+            Err(message) => Action::Respond(error_frame(id, INVALID_PARAMS, &message)),
+        },
+        "tasks/update" => match validate_task_update(object) {
+            Ok(()) => Action::Forward(normalize_params(value)),
+            Err(message) => Action::Respond(error_frame(id, INVALID_PARAMS, &message)),
+        },
         _ => Action::Respond(error_frame(id, METHOD_NOT_FOUND, "method not found")),
     }
 }
@@ -244,6 +253,36 @@ fn ping_is_modern(value: &Value) -> bool {
         .get("io.modelcontextprotocol/clientCapabilities")
         .is_some_and(Value::is_object);
     version_ok && caps_ok
+}
+
+/// Shape-check a `tasks/get` / `tasks/cancel` frame: the
+/// params contract is a non-empty string `taskId`. A malformed
+/// frame is refused here with `-32602` instead of dying inside
+/// the SDK's typed parser.
+fn validate_task_ref(object: &serde_json::Map<String, Value>, method: &str) -> Result<(), String> {
+    let params = match object.get("params") {
+        Some(p) if p.is_object() => p,
+        _ => return Err(format!("{method} requires a taskId")),
+    };
+    match params.get("taskId").and_then(Value::as_str) {
+        Some(task_id) if !task_id.is_empty() => Ok(()),
+        _ => Err(format!("{method} requires a taskId")),
+    }
+}
+
+/// Shape-check a `tasks/update` frame: the `taskId` contract
+/// above, plus `inputResponses` must be a JSON object when
+/// present (it is the response map the SDK routes by key).
+fn validate_task_update(object: &serde_json::Map<String, Value>) -> Result<(), String> {
+    validate_task_ref(object, "tasks/update")?;
+    if let Some(params) = object.get("params") {
+        if let Some(responses) = params.get("inputResponses") {
+            if !responses.is_object() {
+                return Err("inputResponses must be a JSON object".to_string());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Shape-normalize a `tools/call` frame: name → `""` if
@@ -517,6 +556,36 @@ mod tests {
         match classify_str("{\"id\":9,\"method\":\"tools/list\",\"params\":\"x\"}") {
             Action::Forward(f) => assert_eq!(f["params"], json!({})),
             other => panic!("expected forward, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tasks_frames_forward_and_malformed_refuse() {
+        for frame in [
+            "{\"id\":7,\"method\":\"tasks/get\",\"params\":{\"taskId\":\"9c1b2f3e-0000-4000-8000-000000000000\",\"_meta\":{}}}",
+            "{\"id\":8,\"method\":\"tasks/update\",\"params\":{\"taskId\":\"9c1b2f3e-0000-4000-8000-000000000000\",\"inputResponses\":{\"approve\":{\"action\":\"accept\"}},\"_meta\":{}}}",
+            "{\"id\":9,\"method\":\"tasks/cancel\",\"params\":{\"taskId\":\"9c1b2f3e-0000-4000-8000-000000000000\",\"_meta\":{}}}",
+        ] {
+            match classify_str(frame) {
+                Action::Forward(_) => {}
+                other => panic!("expected forward for {frame}, got {other:?}"),
+            }
+        }
+        for (frame, message) in [
+            ("{\"id\":1,\"method\":\"tasks/get\",\"params\":{}}", "tasks/get requires a taskId"),
+            ("{\"id\":1,\"method\":\"tasks/get\"}", "tasks/get requires a taskId"),
+            ("{\"id\":1,\"method\":\"tasks/get\",\"params\":{\"taskId\":7}}", "tasks/get requires a taskId"),
+            ("{\"id\":1,\"method\":\"tasks/cancel\",\"params\":{\"taskId\":\"\"}}", "tasks/cancel requires a taskId"),
+            ("{\"id\":1,\"method\":\"tasks/update\",\"params\":{}}", "tasks/update requires a taskId"),
+            ("{\"id\":1,\"method\":\"tasks/update\",\"params\":{\"taskId\":\"x\",\"inputResponses\":\"nope\"}}", "inputResponses must be a JSON object"),
+        ] {
+            match classify_str(frame) {
+                Action::Respond(f) => {
+                    assert_eq!(f["error"]["code"], INVALID_PARAMS, "{frame}");
+                    assert_eq!(f["error"]["message"], message, "{frame}");
+                }
+                other => panic!("expected respond for {frame}, got {other:?}"),
+            }
         }
     }
 

@@ -23,6 +23,7 @@
 //! tools/list payload as JSON and exits.
 
 mod guard;
+mod tasks;
 
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -31,23 +32,25 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    InitializeResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-    ServerCapabilities, Tool, ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams, ContentBlock,
+    CreateTaskResult, ExtensionCapabilities, GetTaskParams, GetTaskResult, Implementation,
+    InitializeResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities,
+    Tool, ToolAnnotations, UpdateTaskParams,
 };
 use rmcp::service::RequestContext;
+use rmcp::task_manager::{TaskFuture, TaskManager};
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-use bunker_common::api::ArtifactUploadRequest;
 use bunker_client::{
     hash_file, make_artifact_client, make_push_context, pull_artifact, push_paths,
     resolve_cache_ref, resolve_push_provenance, validate_artifact_address, ApiClient, CacheRef,
     ClientConfig,
 };
+use bunker_common::api::ArtifactUploadRequest;
 
 /// One tool's static contract: (name, description, schema,
 /// (readOnly, destructive, idempotent)).
@@ -164,19 +167,21 @@ pub fn tool_specs() -> Vec<Spec> {
 pub fn tool_definitions() -> Vec<Tool> {
     tool_specs()
         .into_iter()
-        .map(|(name, description, schema, (read_only, destructive, idempotent))| {
-            let Value::Object(map) = schema else {
-                unreachable!("tool schemas are objects");
-            };
-            let annotations = ToolAnnotations::from_raw(
-                None,
-                Some(read_only),
-                Some(destructive),
-                Some(idempotent),
-                Some(false),
-            );
-            Tool::new(name, description, map).with_annotations(annotations)
-        })
+        .map(
+            |(name, description, schema, (read_only, destructive, idempotent))| {
+                let Value::Object(map) = schema else {
+                    unreachable!("tool schemas are objects");
+                };
+                let annotations = ToolAnnotations::from_raw(
+                    None,
+                    Some(read_only),
+                    Some(destructive),
+                    Some(idempotent),
+                    Some(false),
+                );
+                Tool::new(name, description, map).with_annotations(annotations)
+            },
+        )
         .collect()
 }
 
@@ -415,8 +420,29 @@ fn render(result: Result<Value>) -> CallToolResult {
 // ---------------------------------------------------------------------------
 // The rmcp server
 
-#[derive(Debug, Default)]
-pub struct BunkerMcp;
+/// The server. Its state is the MCP Tasks runtime and the
+/// adoption policy (see `tasks.rs`); every tool operation is
+/// stateless, driven through the shared client library.
+#[derive(Clone)]
+pub struct BunkerMcp {
+    task_manager: TaskManager,
+    policy: tasks::TaskPolicy,
+}
+
+impl BunkerMcp {
+    pub fn new() -> Self {
+        BunkerMcp {
+            task_manager: TaskManager::new(),
+            policy: tasks::TaskPolicy::shipped(),
+        }
+    }
+}
+
+impl Default for BunkerMcp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl ServerHandler for BunkerMcp {
     fn get_info(&self) -> InitializeResult {
@@ -425,7 +451,11 @@ impl ServerHandler for BunkerMcp {
         server_info.version = env!("CARGO_PKG_VERSION").to_string();
         let mut info = InitializeResult::default();
         info.protocol_version = ProtocolVersion::V_2026_07_28;
-        info.capabilities = ServerCapabilities::builder().enable_tools().build();
+        let mut capabilities = ServerCapabilities::builder().enable_tools().build();
+        let mut extensions = ExtensionCapabilities::new();
+        extensions.insert(tasks::EXT_ID.to_string(), tasks::extension_settings());
+        capabilities.extensions = Some(extensions);
+        info.capabilities = capabilities;
         info.server_info = server_info;
         info
     }
@@ -448,7 +478,7 @@ impl ServerHandler for BunkerMcp {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let name = request.name.to_string();
         if !tool_specs().iter().any(|(n, _, _, _)| *n == name) {
@@ -458,7 +488,62 @@ impl ServerHandler for BunkerMcp {
             ));
         }
         let arguments = Value::Object(request.arguments.unwrap_or_default());
+        // MCP Tasks (SEP-2663): a policy-augmented tool called by
+        // a client that declared the extension on this request
+        // returns a task handle; the work runs on the TaskManager
+        // and its ordinary tool result lands inline in the
+        // terminal `tasks/get`. Every other call — and every call
+        // from a non-declaring client — is the synchronous shape
+        // this server has always returned.
+        let declared = context
+            .client_capabilities()
+            .is_some_and(|caps| caps.supports_tasks());
+        if declared && self.policy.augments(&name) {
+            let task_name = name.clone();
+            let task = self
+                .task_manager
+                .spawn(tasks::task_options(), move |_ctx| -> TaskFuture {
+                    Box::pin(async move { Ok(render(dispatch(&task_name, arguments).await)) })
+                });
+            return Ok(CreateTaskResult::new(task).into());
+        }
         Ok(render(dispatch(&name, arguments).await).into())
+    }
+
+    /// SEP-2663 `tasks/get`: the task's current state, with the
+    /// terminal result or error inlined. Unknown ids are the
+    /// runtime's typed `-32602`.
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, ErrorData> {
+        Ok(GetTaskResult::new(
+            self.task_manager.get_task(&request.task_id)?,
+        ))
+    }
+
+    /// SEP-2663 `tasks/update`: deliver the client's
+    /// inputResponses to the running work. Unknown or
+    /// already-answered keys are ignored by the runtime, per
+    /// spec; a partial set leaves the task `input_required`.
+    async fn update_task(
+        &self,
+        request: UpdateTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.task_manager
+            .update_task(&request.task_id, request.input_responses)
+    }
+
+    /// SEP-2663 `tasks/cancel`: cooperative cancellation. The
+    /// ack is immediate; the task settles as the work decides.
+    async fn cancel_task(
+        &self,
+        request: CancelTaskParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), ErrorData> {
+        self.task_manager.cancel_task(&request.task_id)
     }
 }
 
@@ -478,7 +563,7 @@ async fn run() -> std::io::Result<()> {
     let ordering = guard::Ordering::new();
     let serve = tokio::spawn(async move {
         let transport = AsyncRwTransport::new_server(server_read, server_write);
-        match BunkerMcp.serve(transport).await {
+        match BunkerMcp::new().serve(transport).await {
             Ok(running) => running
                 .waiting()
                 .await
