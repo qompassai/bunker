@@ -85,6 +85,29 @@ fn declared_provenance(info: &ArtifactUploadRequest) -> Option<ArtifactProvenanc
     info.provenance.clone().filter(|p| !p.is_empty())
 }
 
+/// Builds the header value for a stored artifact signature.
+///
+/// Stored signatures are opaque strings produced at signing time,
+/// and the production database carries rows whose classical
+/// signature contains an embedded newline (a rig restore artefact);
+/// `HeaderValue` rejects such bytes, and this serve path used to
+/// `unwrap()` the conversion, so one unrepresentable signature
+/// panicked the request and killed the download (reproduced
+/// against the installed binary: panic at this file's signature
+/// insert, connection closed). Whitespace is not part of the
+/// base64 alphabet the signature payloads use, so stripping ASCII
+/// whitespace restores the exact value the client verifies; a
+/// value that still cannot be represented is omitted, and the
+/// client then fails closed with its named refusal instead of the
+/// server panicking.
+fn signature_header_value(signature: &str) -> Option<HeaderValue> {
+    let cleaned: String = signature
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    HeaderValue::from_str(&cleaned).ok()
+}
+
 fn provenance_of(artifact: &ArtifactRow) -> Option<ArtifactProvenance> {
     let provenance = ArtifactProvenance {
         drv_path: artifact.drv_path.clone(),
@@ -530,10 +553,14 @@ pub async fn download_artifact(
     };
     let mut validators = validator_headers(&facts);
     if let Some(signature) = &artifact.signature {
-        validators.insert(BUNKER_ARTIFACT_SIGNATURE, HeaderValue::from_str(signature).unwrap());
+        if let Some(value) = signature_header_value(signature) {
+            validators.insert(BUNKER_ARTIFACT_SIGNATURE, value);
+        }
     }
     if let Some(signature) = &artifact.sphincs_signature {
-        validators.insert(BUNKER_ARTIFACT_SPHINCS_SIGNATURE, HeaderValue::from_str(signature).unwrap());
+        if let Some(value) = signature_header_value(signature) {
+            validators.insert(BUNKER_ARTIFACT_SPHINCS_SIGNATURE, value);
+        }
     }
     if let Some(provenance) = provenance_of(&artifact) {
         validators.insert(
@@ -912,4 +939,33 @@ pub async fn prune_artifacts(
     )
     .await?;
     Ok(Json(report).into_response())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::signature_header_value;
+
+    #[test]
+    fn clean_signature_passes_through() {
+        let value = signature_header_value("rig:abcDEF123+/=").expect("clean value must convert");
+        assert_eq!(value.to_str().unwrap(), "rig:abcDEF123+/=");
+    }
+
+    #[test]
+    fn newline_bearing_signature_is_normalised() {
+        // The production failure shape: an embedded LF inside the
+        // stored signature. Stripping whitespace restores the exact
+        // base64 payload the client verifies.
+        let value = signature_header_value("rigcheck:abc\ndef\r\n").expect("must convert");
+        assert_eq!(value.to_str().unwrap(), "rigcheck:abcdef");
+    }
+
+    #[test]
+    fn unrepresentable_signature_is_omitted_not_panicked() {
+        // NUL is outside the header-value grammar even after
+        // whitespace stripping; the serve path must omit the
+        // header (client fails closed), never panic.
+        assert!(signature_header_value("rig:abc\u{0}def").is_none());
+    }
 }
