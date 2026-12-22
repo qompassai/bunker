@@ -1,0 +1,70 @@
+{
+  "capabilities": {
+    "extensions": [
+      {
+        "description": "This agent's interface is MCP over stdio, not A2A. The card is a capability manifest and discovery record, not an A2A endpoint declaration; no A2A endpoint exists for this agent. The params carry the invocation facts a client config generator needs to wire this server from the card alone.",
+        "params": {
+          "generatedFrom": {
+            "date": "2026-12-15",
+            "generator": "gunsmith 0.7.0",
+            "sourceCommit": "370bbef"
+          },
+          "implementation": "rmcp",
+          "interface": "mcp",
+          "invocation": {
+            "args": [],
+            "command": "/opt/bunker/bin/bunker-mcp",
+            "protocolEra": "2026-07-28",
+            "transport": "stdio"
+          },
+          "registryName": "ai.qompass/bunker",
+          "tools": [
+            "artifact_index",
+            "artifact_list",
+            "artifact_pin",
+            "artifact_prune",
+            "artifact_push",
+            "artifact_verify",
+            "cache_info",
+            "path_push"
+          ]
+        },
+        "required": false,
+        "uri": "https://qompass.ai/extensions/mcp-interface/v1"
+      }
+    ],
+    "pushNotifications": false,
+    "streaming": false
+  },
+  "defaultInputModes": [
+    "application/json"
+  ],
+  "defaultOutputModes": [
+    "application/json"
+  ],
+  "description": "Qompass AI's Bunker MCP server: an MCP server (stdio transport, rmcp, MCP modern era 2026-07-28) exposing the artefact and store-path surface of Bunker, the estate's post-quantum-signed Nix binary cache — cache configuration and advertised keys (cache_info), artefact publish, listing, and index (artifact_push, artifact_list, artifact_index), bunker-aware verified pull (artifact_verify: classical Ed25519 arm required, SPHINCS+ arm verified whenever the server advertises one), retention pins and policy pruning (artifact_pin, artifact_prune), and Nix store path push with closure (path_push). Bunker serves triple-signed narinfo (classical Ed25519, hybrid, and SPHINCS+ signature arms). This card is a discovery record and capability manifest for catalogues, registries, and client-config generators; bunker-mcp does not expose an A2A endpoint.",
+  "documentationUrl": "https://github.com/qompassai/bunker",
+  "name": "Bunker",
+  "provider": {
+    "organization": "Qompass AI",
+    "url": "https://qompass.ai"
+  },
+  "skills": [
+    {
+      "description": "artifact_index: List the artifact names recorded in a cache (artifact_index, artifact_list, artifact_pin, artifact_prune, artifact_push, artifact_verify, cache_info, path_push).",
+      "id": "bunker-surface",
+      "name": "bunker surface",
+      "tags": [
+        "mcp"
+      ]
+    }
+  ],
+  "supportedInterfaces": [
+    {
+      "protocolBinding": "https://qompass.ai/extensions/mcp-interface/v1",
+      "protocolVersion": "1.0",
+      "url": "/opt/bunker/bin/bunker-mcp"
+    }
+  ],
+  "version": "0.1.0"
+}
