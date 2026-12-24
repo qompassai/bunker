@@ -1,0 +1,35 @@
+{
+  "access_right": "open",
+  "communities": [
+    {
+      "identifier": "qompassai"
+    }
+  ],
+  "contributors": [
+    {
+      "name": "Qompass AI",
+      "type": "Sponsor"
+    }
+  ],
+  "creators": [
+    {
+      "affiliation": "Qompass AI",
+      "name": "Porter, Matthew A.",
+      "orcid": "0000-0002-0302-4812",
+      "type": "Author"
+    }
+  ],
+  "description": "Signed-manifest executor for consequential actions",
+  "language": "eng",
+  "license": "Apache-2.0",
+  "publication_date": "2026-12-24",
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/qompassai/bunker",
+      "relation": "isSupplementTo",
+      "resource_type": "software"
+    }
+  ],
+  "title": "bunker",
+  "upload_type": "software"
+}
